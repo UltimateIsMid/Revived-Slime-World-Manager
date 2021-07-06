@@ -20,6 +20,7 @@ import org.bukkit.craftbukkit.v1_16_R3.CraftWorld;
 import org.bukkit.craftbukkit.v1_16_R3.util.CraftMagicNumbers;
 import org.bukkit.event.world.WorldInitEvent;
 import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.plugin.Plugin;
 
 import java.io.File;
 import java.io.IOException;
@@ -71,9 +72,12 @@ public class v1_16_R3SlimeNMS implements SlimeNMS {
     private CustomWorldServer defaultNetherWorld;
     private CustomWorldServer defaultEndWorld;
 
-    public v1_16_R3SlimeNMS(boolean isPaper) {
+    private Plugin plugin;
+
+    public v1_16_R3SlimeNMS(boolean isPaper, Plugin plugin) {
         try {
             isPaperMC = isPaper;
+            this.plugin = plugin;
             CraftCLSMBridge.initialize(this);
         } catch (NoClassDefFoundError ex) {
 //            LOGGER.error("Failed to find ClassModifier classes. Are you sure you installed it correctly?");
@@ -185,17 +189,13 @@ public class v1_16_R3SlimeNMS implements SlimeNMS {
         mcServer.initWorld(server, worldDataServer, mcServer.getSaveData(), worldDataServer.getGeneratorSettings());
 
         mcServer.server.addWorld(server.getWorld());
-        mcServer.worldServer.put(worldKey, server);
 
+        Bukkit.getScheduler().runTaskLater(plugin, () -> mcServer.worldServer.put(worldKey, server), 1);
+        
         server.setSpawnFlags(world.getPropertyMap().getValue(SlimeProperties.ALLOW_MONSTERS), world.getPropertyMap().getValue(SlimeProperties.ALLOW_ANIMALS));
 
         Bukkit.getPluginManager().callEvent(new WorldInitEvent(server.getWorld()));
         mcServer.loadSpawn(server.getChunkProvider().playerChunkMap.worldLoadListener, server);
-//        try {
-//            world.getLoader().loadWorld(worldName, world.isReadOnly());
-//        } catch(UnknownWorldException | WorldInUseException | IOException e) {
-//            e.printStackTrace();
-//        }
         Bukkit.getPluginManager().callEvent(new WorldLoadEvent(server.getWorld()));
     }
 
@@ -225,16 +225,13 @@ public class v1_16_R3SlimeNMS implements SlimeNMS {
                     worldSettings, levelVersion, serverProps.generatorSettings, Lifecycle.stable());
         } else {
 
-            WorldSettings worldSettings = new WorldSettings(worldName, serverProps.gamemode, false,
-                serverProps.difficulty, false, new GameRules(), mcServer.datapackconfiguration);
-
             // Game rules
             Optional<CompoundTag> gameRules = extraData.getAsCompoundTag("gamerules");
+            GameRules rules = new GameRules();
 
             gameRules.ifPresent(compoundTag -> {
                 NBTTagCompound compound = (NBTTagCompound) Converter.convertTag(compoundTag);
                 Map<String, GameRuleKey<?>> gameRuleKeys = CraftWorld.getGameRulesNMS();
-                GameRules rules = worldSettings.getGameRules();
 
                 compound.getKeys().forEach(gameRule -> {
                     if(gameRuleKeys.containsKey(gameRule)) {
@@ -245,6 +242,9 @@ public class v1_16_R3SlimeNMS implements SlimeNMS {
                     }
                 });
             });
+
+            WorldSettings worldSettings = new WorldSettings(worldName, serverProps.gamemode, false,
+                    serverProps.difficulty, false, rules, mcServer.datapackconfiguration);
 
             worldDataServer = new WorldDataServer(worldSettings, serverProps.generatorSettings, Lifecycle.stable());
         }
