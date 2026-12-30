@@ -1,0 +1,18 @@
+# This is the configuration file for all the slime worlds.
+# Every option except for the source can be left out.
+#
+# worlds:
+#   lobby:
+#     source: file
+#     spawn: 0.5, 64, 0.5
+#     difficulty: peaceful
+#     allowMonsters: false
+#     allowAnimals: false
+#     pvp: false
+#     environment: normal
+#     worldType: default
+#     defaultBiome: minecraft:plains
+#     loadOnStartup: true
+#     readOnly: true
+
+worlds: {}

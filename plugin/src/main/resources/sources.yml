@@ -1,0 +1,28 @@
+# The places where worlds can be stored. Restart the server after changing this file.
+file:
+  path: slime_worlds
+mysql:
+  enabled: false
+  host: 127.0.0.1
+  port: 3306
+  username: slimeworldmanager
+  password: ''
+  database: slimeworldmanager
+  usessl: false
+  # Overrides everything above except for the username and the password, if it's not empty.
+  sqlUrl: ''
+mongodb:
+  enabled: false
+  host: 127.0.0.1
+  port: 27017
+  auth: admin
+  username: slimeworldmanager
+  password: ''
+  database: slimeworldmanager
+  collection: worlds
+  # Overrides the host, port, auth, username and password, if it's not empty.
+  uri: ''
+redis:
+  enabled: false
+  # redis://[user:password@]host[:port][/database], or rediss:// to use TLS
+  uri: redis://127.0.0.1:6379/0

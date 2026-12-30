@@ -1,0 +1,11 @@
+# How often worlds that have changed are stored inside their data source, in minutes.
+# They are always stored when they're unloaded and when the server stops, so this only matters
+# if the server crashes. Use 0 to disable it.
+autosave-interval: 5
+
+# Whether chunks without any blocks and entities should be left out.
+# This makes worlds smaller, but custom biomes of empty chunks are lost.
+prune-empty-chunks: true
+
+# From 1 (fastest) to 19 (smallest).
+compression-level: 3

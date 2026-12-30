@@ -1,95 +1,166 @@
-# We're Moving!
+# Revived Slime World Manager
 
-See https://github.com/InfernalSuite/AdvancedSlimePaper for more updates
+A plugin that keeps whole worlds in one small file or a database, and creates, loads, clones and unloads them
+while the server is running. One jar works on **Spigot and Paper from 1.8 to 26.3**. It is a normal plugin:
+no server fork, no patched server jar and no Java agent.
 
+It continues [Advanced Slime World Manager](https://github.com/Paul19988/Advanced-Slime-World-Manager) by Paul19988,
+which is based on [Slime World Manager](https://github.com/Grinderwolf/Slime-World-Manager) by Grinderwolf. The upstream
+project moved on to AdvancedSlimePaper, a server fork. This one is for people who want to keep their own server.
 
-## Advanced Slime World Manager [![Build Status](https://travis-ci.org/Paul19988/Advanced-Slime-World-Manager.svg?branch=feature%2F1.16)](https://travis-ci.org/Paul19988/Advanced-Slime-World-Manager)
+## Installation
 
-[<img src="https://discordapp.com/assets/e4923594e694a21542a489471ecffa50.svg" alt="" height="55" />](https://discord.gg/YevvsMa)
+1. Download `Revived-Slime-World-Manager-3.0.0.jar` from the [releases](../../releases) and put it into `plugins`.
+   Remove any older SWM or ASWM jar, along with its `slimeworldmanager-classmodifier` Java agent.
+2. Start the server.
+3. Create a world with `/swm create lobby file`, and visit it with `/swm goto lobby`.
 
-ASWM is a fork of Slime World Manager that implements the Slime Region Format, developed by the Hypixel Dev Team. 
-Its goal is to provide server administrators with an easy-to-use tool to load worlds faster and save space.
+## How it works, and what that means for you
 
-## Releases
+Older versions replaced the server's internal chunk code, and needed to be rewritten for every Minecraft version.
+This one doesn't touch it. When a world is loaded, its chunks are unpacked into a temporary world folder and the
+server loads that like any other world. When it is saved, the folder is packed into a single compressed file again,
+and once it is unloaded the folder is deleted.
 
-ASWM releases can be found [here](https://github.com/Paul19988/Advanced-Slime-World-Manager/releases). More recent
-releases can be found in the [Discord](https://discord.gg/YevvsMa) under the #new-builds channel.
+- **Supports many versions with one jar**, and custom server builds that keep the Bukkit API and the usual world format.
+- **Worlds are upgraded by the server itself**, so a world stored on 1.8 can be loaded on 26.3. As with every
+  Minecraft world, there is no way back to an older version. Trying to do so is refused.
+- **Loaded worlds use some disk space.** They are not purely held in memory like in ASWM, so worlds are written to
+  the disk when they load, and the server's own chunk saving still applies.
+- **The main world** (`level-name`) can't be a slime world, because the server loads it before any plugin.
+- **Only existing chunks are stored.** Everything else is empty; there is no terrain generation.
+- Player data, maps, scoreboards and the like belong to the main world and aren't part of a slime world.
 
-## Using SWM in your plugin
+## Tested versions
 
-### Maven
-```xml
-<repositories>
-  <repository>
-    <id>rapture-snapshots</id>
-    <url>https://repo.rapture.pw/repository/maven-snapshots/</url>
-  </repository>
-</repositories>
+Creating, saving, unloading, reloading, cloning, templates, the Nether and End environments, deleting and restarting
+were checked on real servers of these versions:
+
+| Server | Versions |
+| --- | --- |
+| Spigot | 1.8, 1.8.8, 1.21.11, 26.3 |
+| Paper | 1.8.8, 1.9.4, 1.10.2, 1.11.2, 1.12.2, 1.13.2, 1.14.4, 1.15.2, 1.16.5, 1.17.1, 1.18.2, 1.19.4, 1.20.1, 1.20.6, 1.21.1, 1.21.4, 1.21.8, 1.21.11, 26.1.2, 26.2, 26.3, 26.4.1 |
+
+Versions in between should work too, but weren't tried. The checks were automated, without players online. Folia is not
+supported.
+
+## Commands
+
+`/swm` can also be written as `/rswm` or `/aswm`. `swm.*` contains every permission, and operators have it by default.
+
+| Command | Permission | |
+| --- | --- | --- |
+| `/swm help` | none | Lists the commands. |
+| `/swm version` | none | Shows the plugin version. |
+| `/swm create <world> <source> [environment]` | `swm.createworld` | Creates an empty world. |
+| `/swm import <path> <source> [name]` | `swm.importworld` | Converts a traditional world. |
+| `/swm load <world>` | `swm.loadworld` | Loads a world from `worlds.yml`. |
+| `/swm load-template <template> <world>` | `swm.loadworld.template` | Loads a temporary copy that is never stored. |
+| `/swm clone <template> <world> [source]` | `swm.cloneworld` | Clones a world and stores the clone. |
+| `/swm save <world>` | `swm.saveworld` | Stores a loaded world. |
+| `/swm unload <world>` | `swm.unloadworld` | Stores and unloads a world. |
+| `/swm migrate <world> <source>` | `swm.migrate` | Moves a world to another data source. |
+| `/swm setspawn <world> [x] [y] [z]` | `swm.setspawn` | Changes the spawn point. |
+| `/swm goto <world> [player]` | `swm.goto` | Teleports you or someone else. |
+| `/swm list [slime] [page]` | `swm.worldlist` | Lists the loaded worlds. |
+| `/swm dslist <source> [page]` | `swm.dslist` | Lists the worlds inside a data source. |
+| `/swm delete <world> [source]` | `swm.deleteworld` | Deletes a world forever. Has to be entered twice. |
+| `/swm reload` | `swm.reload` | Reloads `config.yml` and `worlds.yml`. |
+
+### Importing a world
+
+Unload the world or stop the server that uses it, then run `/swm import <path to its folder> file <name>`. The original
+folder is left alone. If the new name is the same as the name of a folder inside your server, move that folder away before
+loading the slime world. The plugin never replaces folders it didn't create.
+
+## Configuration
+
+Everything is inside `plugins/SlimeWorldManager`.
+
+**`sources.yml`** sets where worlds are stored: `file` (a folder, `slime_worlds` by default), `mysql` (MySQL or
+MariaDB), `mongodb` and `redis`. Restart the server after changing it. Several servers can share one source. A world
+is locked while a server uses it, so others can only load it if it is read-only.
+
+**`config.yml`** contains the autosave interval, whether empty chunks are left out, and the compression level.
+
+**`worlds.yml`** lists the worlds. The commands add them for you. Everything but `source` is optional:
+
+```yaml
+worlds:
+  lobby:
+    source: file
+    spawn: 0.5, 64, 0.5
+    difficulty: peaceful
+    allowMonsters: false
+    allowAnimals: false
+    pvp: false
+    environment: normal
+    worldType: default
+    defaultBiome: minecraft:plains
+    loadOnStartup: true
+    readOnly: true
 ```
 
-```xml
-<dependencies>
-  <dependency>
-    <groupId>com.grinderwolf</groupId>
-    <artifactId>slimeworldmanager-api</artifactId>
-    <version>INSERT LATEST VERSION HERE</version>
-    <scope>provided</scope>
-  </dependency>
-</dependencies>
+Changes to a `readOnly` world are lost once it is unloaded.
+
+### After a crash
+
+Worlds are stored every five minutes, when they are unloaded and when the server stops. If the server crashes, the
+temporary folder of each loaded world is moved to `plugins/SlimeWorldManager/recovery` on the next start. If the stored
+version misses something, import that folder under a new name.
+
+## Coming from SWM or ASWM
+
+The plugin name, folder, permissions and `worlds.yml` stay the same, so replace the jar and start the server.
+**Back up your worlds first**: worlds are converted as soon as they are saved, and the old plugins can't read the result.
+
+- `.slime` files made by SWM and ASWM (format version 1 to 9) can be loaded. Files made by AdvancedSlimePaper (version 10
+  and up) can't.
+- `/swm debug` and bStats are gone.
+- Plugins that only use `SlimePlugin`, `SlimeLoader`, the events and the properties should work after being checked
+  against the new API. The classes that exposed chunks as NBT (`SlimeChunk`, `SlimeChunkSection` and flow-nbt) and the
+  deprecated `SlimeWorld.SlimeProperties` have been removed; use `SlimeProperties` and `SlimePropertyMap` instead.
+
+## API
+
+The API isn't on a public Maven repository. Run `./gradlew :api:publishToMavenLocal`, add `mavenLocal()` and depend on
+`com.grinderwolf:slimeworldmanager-api:3.0.0` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
+to your `plugin.yml`.
+
+```java
+SlimePlugin swm = (SlimePlugin) Bukkit.getPluginManager().getPlugin("SlimeWorldManager");
+SlimeLoader loader = swm.getLoader("file");
+
+SlimePropertyMap properties = new SlimePropertyMap();
+properties.setValue(SlimeProperties.SPAWN_Y, 64);
+properties.setValue(SlimeProperties.DIFFICULTY, "normal");
+
+// Reads the world in the background, then generates it without unpacking it on the main thread
+swm.asyncLoadWorld(loader, "arena", true, properties).thenAccept(loaded ->
+        loaded.ifPresent(arena -> swm.asyncGenerateWorld(arena.clone("arena-1")).thenAccept(world -> {
+            // world is an Optional<World>
+        })));
+
+// Later, on the main thread. The second argument is whether to store its changes.
+swm.unloadWorld("arena-1", false);
 ```
 
-### Gradle
-```groovy
-repositories {
-    maven { url = 'https://repo.rapture.pw/repository/maven-snapshots/' }
-}
+`Bukkit.unloadWorld` works as well. Register your own `SlimeLoader` with `registerLoader` to store worlds elsewhere.
 
-dependencies {
-    compileOnly 'com.grinderwolf:slimeworldmanager-api:INSERT LATEST VERSION HERE'
-}
+## Building
+
+You need JDK 17 or newer.
+
+```
+./gradlew build
 ```
 
-**If you run into any Flow-NBT errors when building your project, add the additional repository: `https://repo.rapture.pw/repository/maven-releases/`**
+The plugin ends up in `plugin/build/libs`. `build` also tests it against embedded MariaDB, MongoDB and Redis servers.
+The world format is described in [FORMAT.md](FORMAT.md), and the old one in [LEGACY_SLIME_FORMAT.txt](LEGACY_SLIME_FORMAT.txt).
 
-### Javadocs
+## Credits and license
 
-The Javadocs can be found [here](https://grinderwolf.github.io/Slime-World-Manager/apidocs/).
+Grinderwolf made Slime World Manager. Paul19988, Jools, SoapTurtle, Gerolmed, b0ykoe, Owen, ComputerNerd100 and other
+contributors made Advanced Slime World Manager. The original Slime Region Format was designed by the Hypixel team.
 
-## Wiki Overview
- * Plugin Usage
-    * [Installing ASWM](.docs/usage/install.md)
-    * [Using ASWM](.docs/usage/using.md)
-    * [Commands & Permissions](.docs/usage/commands-and-permissions.md)
- * Configuration
-    * [Setting up the Data Sources](.docs/config/setup-data-sources.md)
-    * [Converting Traditional Worlds Into the SRF](.docs/config/convert-world-to-srf.md)
-    * [Configuring Worlds](.docs/config/configure-world.md)
- * SWM API
-    * [Getting Started](.docs/api/setup-dev.md)
-    * [World Properties](.docs/api/properties.md)
-    * [Loading a World](.docs/api/load-world.md)
-    * [Migrating a World](.docs/api/migrate-world.md)
-    * [Importing a World](.docs/api/import-world.md)
-    * [Using Custom Data Sources](.docs/api/use-data-source.md)
-    * [Custom Build Preparation](.docs/api/custom-build-preparation.md)
- * Other
-   * [FAQ](.docs/other/faq.md)
-
-## Credits
-
-Thanks to:
- * All the contributors that actively maintain ASWM and added features to SWM.
- * [Paul19988](https://github.com/Paul19988) - ASWM Creator.
- * [ComputerNerd100](https://github.com/ComputerNerd100) - Large Contributor & Maintainer.
- * [b0ykoe](https://github.com/b0ykoe) - Provider of build services & repositories.
- * [Owen1212055](https://github.com/Owen1212055) - Large Contributor & Maintainer.
- * [Gerolmed](https://github.com/Gerolmed) - Contributor & Maintainer.
- * [Grinderwolf](https://github.com/Grinderwolf) - The original creator.
- * [Glare](https://glaremasters.me) - Providing the original Maven repository.
- * [Minikloon](https://twitter.com/Minikloon) and all the [Hypixel](https://twitter.com/HypixelNetwork) team for developing the SRF.
- 
-## YourKit
-
-YourKit supports open source projects with innovative and intelligent tools for monitoring and profiling Java and .NET applications. YourKit is the creator of [YourKit Java Profiler](https://www.yourkit.com/java/profiler/), [YourKit .NET Profiler](https://www.yourkit.com/.net/profiler/) and [YourKit YouMonitor](https://www.yourkit.com/youmonitor/).
-
-![YourKit](https://www.yourkit.com/images/yklogo.png)
+Licensed under the [GNU General Public License v3](LICENSE), like the projects it is based on.

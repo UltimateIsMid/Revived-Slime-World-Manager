@@ -1,0 +1,229 @@
+package com.grinderwolf.swm.plugin.format;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
+
+/**
+ * Reads and writes folders of region (.mca) files, the one storage format shared by every version since 1.2.
+ */
+public final class RegionFolder {
+
+    private static final Pattern REGION_NAME = Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
+    private static final int SECTOR = 4096;
+    private static final int EXTERNAL = 128;
+
+    private RegionFolder() {
+    }
+
+    /**
+     * Reads all the files inside a folder without parsing them, which is quick enough to be done on the main thread.
+     */
+    public static Map<String, byte[]> capture(File folder) throws IOException {
+        Map<String, byte[]> files = new HashMap<>();
+        File[] children = folder.listFiles();
+
+        if (children != null) {
+            for (File file : children) {
+                if (file.length() > 0 && (REGION_NAME.matcher(file.getName()).matches() || file.getName().endsWith(".mcc"))) {
+                    files.put(file.getName(), Files.readAllBytes(file.toPath()));
+                }
+            }
+        }
+
+        return files;
+    }
+
+    /**
+     * Extracts the uncompressed chunks out of captured files.
+     *
+     * @param lenient whether chunks that cannot be read should be skipped.
+     */
+    public static SortedMap<Long, byte[]> parse(Map<String, byte[]> files, boolean lenient) throws IOException {
+        SortedMap<Long, byte[]> chunks = new TreeMap<>();
+
+        for (Map.Entry<String, byte[]> entry : files.entrySet()) {
+            Matcher matcher = REGION_NAME.matcher(entry.getKey());
+
+            if (!matcher.matches()) {
+                continue;
+            }
+
+            int regionX = Integer.parseInt(matcher.group(1));
+            int regionZ = Integer.parseInt(matcher.group(2));
+            byte[] region = entry.getValue();
+            ByteBuffer buffer = ByteBuffer.wrap(region);
+
+            if (region.length < 2 * SECTOR) {
+                continue; // Only partially created, so it does not contain any chunks
+            }
+
+            for (int i = 0; i < 1024; i++) {
+                int location = buffer.getInt(i * 4);
+
+                if (location == 0) {
+                    continue;
+                }
+
+                int x = (regionX << 5) + (i & 31);
+                int z = (regionZ << 5) + (i >> 5);
+
+                try {
+                    chunks.put(WorldSnapshot.key(x, z), readChunk(files, buffer, (location >>> 8) * SECTOR, x, z));
+                } catch (IOException | RuntimeException ex) {
+                    if (!lenient) {
+                        throw new IOException("Failed to read chunk " + x + ", " + z + " of " + entry.getKey(), ex);
+                    }
+                }
+            }
+        }
+
+        return chunks;
+    }
+
+    private static byte[] readChunk(Map<String, byte[]> files, ByteBuffer region, int offset, int x, int z) throws IOException {
+        int length = region.getInt(offset) - 1;
+        int type = region.get(offset + 4) & 0xFF;
+        byte[] data;
+
+        if ((type & EXTERNAL) != 0) {
+            data = files.get("c." + x + "." + z + ".mcc");
+            type &= ~EXTERNAL;
+
+            if (data == null) {
+                throw new IOException("Missing external chunk file");
+            }
+        } else {
+            if (length < 0 || offset + 5 + length > region.capacity()) {
+                throw new IOException("Invalid chunk length " + length);
+            }
+
+            data = new byte[length];
+            System.arraycopy(region.array(), offset + 5, data, 0, length);
+        }
+
+        switch (type) {
+            case 1:
+                return readFully(new GZIPInputStream(new ByteArrayInputStream(data)), data.length);
+            case 2:
+                return readFully(new InflaterInputStream(new ByteArrayInputStream(data)), data.length);
+            case 3:
+                return data;
+            case 4:
+                return Lz4Block.decompress(data);
+            default:
+                throw new IOException("Unknown chunk compression type " + type);
+        }
+    }
+
+    private static byte[] readFully(InputStream in, int compressedLength) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, compressedLength * 4));
+        byte[] buffer = new byte[8192];
+        int read;
+
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+        }
+
+        return out.toByteArray();
+    }
+
+    /**
+     * Writes chunks to region files. The folder must not contain any.
+     *
+     * @param externalChunks whether the server supports chunks bigger than 1 MiB (1.15+).
+     */
+    public static void write(File folder, SortedMap<Long, byte[]> chunks, boolean externalChunks) throws IOException {
+        Files.createDirectories(folder.toPath());
+        Map<Long, Map<Integer, Long>> regions = new HashMap<>();
+
+        for (long key : chunks.keySet()) {
+            int x = WorldSnapshot.keyX(key);
+            int z = WorldSnapshot.keyZ(key);
+            regions.computeIfAbsent(WorldSnapshot.key(x >> 5, z >> 5), k -> new TreeMap<>()).put((x & 31) + (z & 31) * 32, key);
+        }
+
+        Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+
+        try {
+            for (Map.Entry<Long, Map<Integer, Long>> region : regions.entrySet()) {
+                writeRegion(folder, region.getKey(), region.getValue(), chunks, externalChunks, deflater);
+            }
+        } finally {
+            deflater.end();
+        }
+    }
+
+    private static void writeRegion(File folder, long region, Map<Integer, Long> indices, SortedMap<Long, byte[]> chunks,
+                                    boolean externalChunks, Deflater deflater) throws IOException {
+        File file = new File(folder, "r." + WorldSnapshot.keyX(region) + "." + WorldSnapshot.keyZ(region) + ".mca");
+        ByteBuffer header = ByteBuffer.allocate(2 * SECTOR);
+        int timestamp = (int) (System.currentTimeMillis() / 1000L);
+        int sector = 2;
+
+        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW)) {
+            channel.position(2 * SECTOR);
+
+            for (Map.Entry<Integer, Long> index : indices.entrySet()) {
+                long key = index.getValue();
+                ByteArrayOutputStream compressed = new ByteArrayOutputStream(8192);
+                deflater.reset();
+
+                try (DeflaterOutputStream out = new DeflaterOutputStream(compressed, deflater, 8192)) {
+                    out.write(chunks.get(key));
+                }
+
+                byte[] data = compressed.toByteArray();
+                int type = 2;
+                int sectors = (data.length + 5 + SECTOR - 1) / SECTOR;
+
+                if (sectors > 255) {
+                    String name = "c." + WorldSnapshot.keyX(key) + "." + WorldSnapshot.keyZ(key) + ".mcc";
+
+                    if (!externalChunks) {
+                        throw new IOException("Chunk " + name + " is bigger than 1 MiB, which this server version does not support");
+                    }
+
+                    Files.write(new File(folder, name).toPath(), data);
+                    data = new byte[0];
+                    type |= EXTERNAL;
+                    sectors = 1;
+                }
+
+                ByteBuffer body = ByteBuffer.allocate(sectors * SECTOR);
+                body.putInt(data.length + 1).put((byte) type).put(data);
+                body.rewind();
+                writeFully(channel, body);
+
+                header.putInt(index.getKey() * 4, sector << 8 | sectors);
+                header.putInt(SECTOR + index.getKey() * 4, timestamp);
+                sector += sectors;
+            }
+
+            channel.position(0);
+            writeFully(channel, header);
+        }
+    }
+
+    private static void writeFully(FileChannel channel, ByteBuffer buffer) throws IOException {
+        while (buffer.hasRemaining()) {
+            channel.write(buffer);
+        }
+    }
+}

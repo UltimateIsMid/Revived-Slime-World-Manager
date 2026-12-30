@@ -1,0 +1,30 @@
+name: SlimeWorldManager
+version: '${version}'
+main: com.grinderwolf.swm.plugin.SWMPlugin
+api-version: '1.13'
+authors: [Grinderwolf, Paul19988, Jools, SoapTurtle, Gerolmed, b0ykoe, Owen, ComputerNerd100, UltimateIsMid]
+description: Stores whole worlds in a single small file or a database, and loads, clones and unloads them on the fly. Works from 1.8 to 26.x.
+website: https://github.com/UltimateIsMid/Revived-Slime-World-Manager
+commands:
+  swm:
+    aliases: [aswm, rswm]
+    description: Main SWM command.
+    usage: /swm help
+permissions:
+  swm.*:
+    default: op
+    children:
+      swm.reload: true
+      swm.goto: true
+      swm.worldlist: true
+      swm.dslist: true
+      swm.importworld: true
+      swm.loadworld: true
+      swm.loadworld.template: true
+      swm.cloneworld: true
+      swm.createworld: true
+      swm.unloadworld: true
+      swm.migrate: true
+      swm.saveworld: true
+      swm.setspawn: true
+      swm.deleteworld: true

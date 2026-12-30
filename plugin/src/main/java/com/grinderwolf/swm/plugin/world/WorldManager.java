@@ -1,0 +1,661 @@
+package com.grinderwolf.swm.plugin.world;
+
+import com.grinderwolf.swm.api.exceptions.SlimeException;
+import com.grinderwolf.swm.api.loaders.SlimeLoader;
+import com.grinderwolf.swm.api.world.properties.SlimeProperties;
+import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
+import com.grinderwolf.swm.plugin.SWMPlugin;
+import com.grinderwolf.swm.plugin.format.WorldSnapshot;
+import com.grinderwolf.swm.plugin.server.ChunkFlusher;
+import com.grinderwolf.swm.plugin.server.ServerVersion;
+import com.grinderwolf.swm.plugin.server.VoidGenerators;
+import com.grinderwolf.swm.plugin.server.WorldLayout;
+import org.bukkit.Bukkit;
+import org.bukkit.Difficulty;
+import org.bukkit.World;
+import org.bukkit.WorldCreator;
+import org.bukkit.WorldType;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.world.WorldInitEvent;
+import org.bukkit.event.world.WorldUnloadEvent;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+
+/**
+ * Adds slime worlds to the server, and stores and removes them again.
+ */
+public final class WorldManager implements Listener {
+
+    private static final String MARKER_NAME = "name", MARKER_SOURCE = "source", MARKER_READ_ONLY = WorldFolder.READ_ONLY,
+            MARKER_STORED = WorldFolder.STORED, MARKER_PROPERTY = "property.";
+
+    /** A world that is part of the server. */
+    private static final class ActiveWorld {
+
+        private final SlimeWorldImpl world;
+        private final World bukkitWorld;
+        private final Object handle;
+        private final WorldFolder folder;
+        /** Set while the world is unloaded by this class, which then takes care of everything by itself. */
+        private boolean unloading;
+
+        private ActiveWorld(SlimeWorldImpl world, World bukkitWorld, Object handle, WorldFolder folder) {
+            this.world = world;
+            this.bukkitWorld = bukkitWorld;
+            this.handle = handle;
+            this.folder = folder;
+        }
+    }
+
+    private final SWMPlugin plugin;
+    private final int dataVersion;
+    private final WorldLayout layout;
+    private final ChunkFlusher flusher;
+    private final Map<String, ActiveWorld> active = new ConcurrentHashMap<>();
+    /** Names of the worlds whose folder is being created or deleted. */
+    private final Set<String> busy = ConcurrentHashMap.newKeySet();
+    /** Everything that is stored goes through a single thread, so older data can never replace newer. */
+    private final ExecutorService storage = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "RSWM storage"));
+
+    public WorldManager(SWMPlugin plugin, int dataVersion) {
+        this.plugin = plugin;
+        this.dataVersion = dataVersion;
+        this.layout = WorldLayout.detect();
+        this.flusher = new ChunkFlusher(plugin.getLogger());
+    }
+
+    public WorldLayout getLayout() {
+        return layout;
+    }
+
+    private static String key(String worldName) {
+        return worldName.toLowerCase(Locale.ROOT);
+    }
+
+    public SlimeWorldImpl getActiveWorld(String worldName) {
+        ActiveWorld world = active.get(key(worldName));
+        return world == null ? null : world.world;
+    }
+
+    // Generating worlds
+
+    /**
+     * Writes the temporary folder of a world. Can be called from any thread.
+     */
+    public void prepare(SlimeWorldImpl world) throws IOException {
+        String name = world.getName();
+
+        if (Bukkit.getWorld(name) != null || !busy.add(key(name))) {
+            throw new IllegalArgumentException("World " + name + " is already loaded, or being loaded or unloaded!");
+        }
+
+        try {
+            // Paper 26.1+ would move a traditional world with that name to where the temporary folder goes
+            File traditional = new File(Bukkit.getWorldContainer(), name);
+
+            if (layout == WorldLayout.SHARED && traditional.exists()) {
+                throw new IOException(WorldFolder.describeConflict(traditional));
+            }
+
+            World.Environment environment = getEnvironment(world.getPropertyMap());
+            WorldSnapshot snapshot = world.getSnapshot();
+            Object id = snapshot.getExtra().get(SlimeWorldImpl.UUID_KEY);
+            UUID uuid = world.isPersistent() && id instanceof String ? UUID.fromString((String) id) : null;
+
+            createFolder(name, environment).create(snapshot, createMarker(world, false), uuid, dataVersion >= ServerVersion.V1_15);
+        } catch (IOException | RuntimeException ex) {
+            busy.remove(key(name));
+            throw ex;
+        }
+    }
+
+    private WorldFolder createFolder(String worldName, World.Environment environment) {
+        return new WorldFolder(layout.getRoot(worldName), layout.getDimension(worldName, environment));
+    }
+
+    private static World.Environment getEnvironment(SlimePropertyMap properties) {
+        return World.Environment.valueOf(properties.getValue(SlimeProperties.ENVIRONMENT).toUpperCase(Locale.ROOT));
+    }
+
+    /**
+     * Gives up a world that has been loaded, but will not be generated.
+     */
+    public void release(SlimeWorldImpl world) {
+        if (getActiveWorld(world.getName()) == world) {
+            return;
+        }
+
+        plugin.forget(world);
+
+        try {
+            unlock(world);
+        } catch (IOException | SlimeException ex) {
+            plugin.getLogger().log(Level.SEVERE, "Failed to unlock world " + world.getName(), ex);
+        }
+    }
+
+    /**
+     * Undoes {@link #prepare(SlimeWorldImpl)}.
+     */
+    public void discard(SlimeWorldImpl world) {
+        deleteFolder(layout.getRoot(world.getName()));
+        busy.remove(key(world.getName()));
+    }
+
+    /**
+     * Adds a world to the server, once it has been prepared. Must be called on the main thread.
+     */
+    public World generate(SlimeWorldImpl world) {
+        SlimePropertyMap properties = world.getPropertyMap();
+        World.Environment environment = getEnvironment(properties);
+        WorldFolder folder = createFolder(world.getName(), environment);
+
+        try {
+            WorldCreator creator = new WorldCreator(world.getName())
+                    .environment(environment)
+                    .generator(VoidGenerators.create(properties))
+                    .generateStructures(false);
+            WorldType type = WorldType.getByName(properties.getValue(SlimeProperties.WORLD_TYPE));
+
+            if (type != null) {
+                creator.type(type);
+            }
+
+            World bukkitWorld = Bukkit.createWorld(creator);
+
+            if (bukkitWorld == null) {
+                throw new IllegalStateException("The server refused to create world " + world.getName());
+            }
+
+            active.put(key(world.getName()), new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder));
+            applyProperties(world, bukkitWorld);
+            return bukkitWorld;
+        } catch (RuntimeException ex) {
+            if (Bukkit.getWorld(world.getName()) == null) {
+                deleteFolder(folder.getRoot());
+            }
+
+            throw ex;
+        } finally {
+            busy.remove(key(world.getName()));
+        }
+    }
+
+    private void applyProperties(SlimeWorldImpl world, World bukkitWorld) {
+        SlimePropertyMap properties = world.getPropertyMap();
+        WorldState.apply(bukkitWorld, world.getSnapshot().getExtra().get(SlimeWorldImpl.STATE));
+
+        bukkitWorld.setAutoSave(!world.isReadOnly());
+        bukkitWorld.setDifficulty(Difficulty.valueOf(properties.getValue(SlimeProperties.DIFFICULTY).toUpperCase(Locale.ROOT)));
+        bukkitWorld.setSpawnFlags(properties.getValue(SlimeProperties.ALLOW_MONSTERS), properties.getValue(SlimeProperties.ALLOW_ANIMALS));
+        bukkitWorld.setPVP(properties.getValue(SlimeProperties.PVP));
+        bukkitWorld.setSpawnLocation(properties.getValue(SlimeProperties.SPAWN_X), properties.getValue(SlimeProperties.SPAWN_Y),
+                properties.getValue(SlimeProperties.SPAWN_Z));
+    }
+
+    private static Object getHandle(World world) {
+        try {
+            return world.getClass().getMethod("getHandle").invoke(world);
+        } catch (ReflectiveOperationException ex) {
+            return world;
+        }
+    }
+
+    /**
+     * Loading the chunks around the spawn is what takes the longest when creating a world, and
+     * there's no need for it: they're loaded once players get there.
+     */
+    @EventHandler(priority = EventPriority.LOWEST)
+    @SuppressWarnings("deprecation")
+    public void onWorldInit(WorldInitEvent event) {
+        if (busy.contains(key(event.getWorld().getName()))) {
+            try {
+                event.getWorld().setKeepSpawnInMemory(false);
+            } catch (RuntimeException | LinkageError ignored) { // Newer versions don't have spawn chunks at all
+            }
+        }
+    }
+
+    // Storing worlds
+
+    private void requireMainThread() {
+        if (!Bukkit.isPrimaryThread()) {
+            throw new IllegalStateException("Worlds can only be saved and unloaded on the main thread!");
+        }
+    }
+
+    /**
+     * Collects what the server doesn't store inside chunks.
+     */
+    private Map<String, Object> captureExtra(ActiveWorld world) {
+        Map<String, Object> extra = new LinkedHashMap<>(world.world.getSnapshot().getExtra());
+        extra.put(SlimeWorldImpl.UUID_KEY, world.bukkitWorld.getUID().toString());
+        extra.put(SlimeWorldImpl.STATE, WorldState.capture(world.bukkitWorld));
+        return extra;
+    }
+
+    private void store(ActiveWorld world, WorldFolder.Capture capture, Map<String, Object> extra, boolean force) throws IOException {
+        world.world.store(capture.parse(dataVersion, extra, plugin.getSettings().isPruneEmptyChunks()), force);
+    }
+
+    /**
+     * Stores a loaded world. Must be called on the main thread, but only flushing and reading its files is done on it.
+     */
+    public CompletableFuture<Void> save(String worldName, boolean force) {
+        requireMainThread();
+        ActiveWorld world = active.get(key(worldName));
+
+        if (world == null) {
+            throw new IllegalArgumentException("World " + worldName + " is not a loaded slime world!");
+        }
+
+        if (!world.world.isPersistent()) {
+            throw new IllegalArgumentException("World " + worldName + " is read-only!");
+        }
+
+        CompletableFuture<Void> future = new CompletableFuture<>();
+
+        try {
+            flusher.save(world.bukkitWorld, world.folder.getDimension());
+            WorldFolder.Capture capture = world.folder.capture();
+            Map<String, Object> extra = captureExtra(world);
+
+            storage.execute(() -> {
+                try {
+                    store(world, capture, extra, force);
+                    future.complete(null);
+                } catch (Exception | OutOfMemoryError ex) {
+                    future.completeExceptionally(ex);
+                }
+            });
+        } catch (IOException ex) {
+            future.completeExceptionally(ex);
+        }
+
+        return future;
+    }
+
+    /**
+     * Stores all worlds that have changed, one per second to spread the load.
+     */
+    public void saveAll() {
+        int delay = 0;
+
+        for (ActiveWorld world : active.values()) {
+            if (!world.world.isPersistent()) {
+                continue;
+            }
+
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (active.get(key(world.world.getName())) == world) {
+                    save(world.world.getName(), false).whenComplete((result, ex) -> {
+                        if (ex != null) {
+                            plugin.getLogger().log(Level.SEVERE, "Failed to save world " + world.world.getName() + ", trying again later", ex);
+                        }
+                    });
+                }
+            }, delay);
+            delay += 20;
+        }
+    }
+
+    // Unloading worlds
+
+    /**
+     * Unloads a world. Must be called on the main thread.
+     */
+    public CompletableFuture<Boolean> unload(String worldName, boolean save) {
+        requireMainThread();
+        ActiveWorld world = active.get(key(worldName));
+
+        if (world == null) {
+            throw new IllegalArgumentException("World " + worldName + " is not a loaded slime world!");
+        }
+
+        boolean store = save && world.world.isPersistent();
+        CompletableFuture<Boolean> future = new CompletableFuture<>();
+
+        if (!world.bukkitWorld.getPlayers().isEmpty()) {
+            future.complete(false);
+            return future;
+        }
+
+        Map<String, Object> extra;
+
+        try {
+            if (store) {
+                flusher.save(world.bukkitWorld, world.folder.getDimension());
+            }
+
+            extra = captureExtra(world);
+        } catch (IOException ex) {
+            future.completeExceptionally(ex);
+            return future;
+        }
+
+        world.unloading = true;
+
+        try {
+            if (!Bukkit.unloadWorld(world.bukkitWorld, false)) {
+                future.complete(false);
+                return future;
+            }
+        } finally {
+            world.unloading = false;
+        }
+
+        finishUnload(world, extra, store, future);
+        return future;
+    }
+
+    /**
+     * Handles worlds unloaded by someone else through the Bukkit API.
+     */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onWorldUnload(WorldUnloadEvent event) {
+        ActiveWorld world = active.get(key(event.getWorld().getName()));
+
+        if (world == null || world.unloading || world.bukkitWorld != event.getWorld()) {
+            return;
+        }
+
+        Map<String, Object> extra = captureExtra(world);
+
+        // Whether the world is going to be saved can't be known here. But by the next tick its folder
+        // contains exactly what is supposed to be stored in either case.
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (Bukkit.getWorld(world.world.getName()) == world.bukkitWorld) {
+                return; // The server changed its mind
+            }
+
+            finishUnload(world, extra, world.world.isPersistent(), new CompletableFuture<>());
+        });
+    }
+
+    private void finishUnload(ActiveWorld world, Map<String, Object> extra, boolean store, CompletableFuture<Boolean> future) {
+        SlimeWorldImpl slimeWorld = world.world;
+        String name = slimeWorld.getName();
+        File root = world.folder.getRoot();
+
+        busy.add(key(name));
+        active.remove(key(name), world);
+        plugin.forget(slimeWorld);
+        flusher.releaseRegionFiles(world.handle, root);
+
+        storage.execute(() -> {
+            Throwable failure = null;
+
+            try {
+                if (store) {
+                    store(world, world.folder.capture(), extra, true);
+                }
+            } catch (Exception | OutOfMemoryError ex) {
+                failure = ex;
+            }
+
+            try {
+                unlock(slimeWorld);
+            } catch (IOException | SlimeException ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to unlock world " + name, ex);
+            }
+
+            if (failure == null) {
+                deleteFolder(root);
+            } else {
+                plugin.getLogger().log(Level.SEVERE, "Failed to store world " + name, failure);
+                moveToRecovery(root, name);
+            }
+
+            busy.remove(key(name));
+
+            if (failure == null) {
+                future.complete(true);
+            } else {
+                future.completeExceptionally(failure);
+            }
+        });
+    }
+
+    private void unlock(SlimeWorldImpl world) throws IOException, SlimeException {
+        synchronized (world) {
+            if (world.isLocked() && world.getLoader() != null) {
+                world.setLocked(false);
+                world.getLoader().unlockWorld(world.getName());
+            }
+        }
+    }
+
+    /**
+     * Stores all worlds and releases their locks, as the server is about to stop.
+     */
+    public void shutdown() {
+        storage.shutdown();
+
+        try {
+            if (!storage.awaitTermination(2, TimeUnit.MINUTES)) {
+                plugin.getLogger().severe("Worlds are still being stored after two minutes, giving up on them.");
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+
+        for (ActiveWorld world : active.values()) {
+            SlimeWorldImpl slimeWorld = world.world;
+
+            if (!slimeWorld.isPersistent()) {
+                continue;
+            }
+
+            try {
+                flusher.save(world.bukkitWorld, world.folder.getDimension());
+                store(world, world.folder.capture(), captureExtra(world), true);
+                world.folder.writeMarker(createMarker(slimeWorld, true));
+            } catch (Exception | OutOfMemoryError ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to store world " + slimeWorld.getName()
+                        + ". A copy of it will be kept the next time the server starts.", ex);
+            }
+
+            try {
+                unlock(slimeWorld);
+            } catch (IOException | SlimeException ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to unlock world " + slimeWorld.getName(), ex);
+            }
+        }
+
+        active.clear();
+    }
+
+    // Migrating worlds
+
+    /**
+     * Moves the stored data of a world, which can be loaded, to another data source.
+     */
+    public void migrate(String worldName, SlimeLoader from, SlimeLoader to) throws IOException, SlimeException {
+        SlimeWorldImpl world = getActiveWorld(worldName);
+
+        if (world != null && world.isPersistent() && world.getLoader() == from) {
+            synchronized (world) { // Wait for the world to be stored, if it's being stored right now
+                to.saveWorld(worldName, from.loadWorld(worldName, true), world.isLocked());
+                world.setLoader(to);
+                from.unlockWorld(worldName);
+                from.deleteWorld(worldName);
+            }
+
+            return;
+        }
+
+        byte[] data = from.loadWorld(worldName, false); // Makes sure it's not in use
+        boolean stored = false;
+
+        try {
+            to.saveWorld(worldName, data, false);
+            stored = true;
+        } finally {
+            from.unlockWorld(worldName);
+
+            if (stored) {
+                from.deleteWorld(worldName);
+            }
+        }
+    }
+
+    // Folders
+
+    private Properties createMarker(SlimeWorldImpl world, boolean stored) {
+        Properties marker = new Properties();
+        marker.setProperty(MARKER_NAME, world.getName());
+        marker.setProperty(MARKER_READ_ONLY, String.valueOf(!world.isPersistent()));
+        marker.setProperty(MARKER_STORED, String.valueOf(stored));
+        String source = plugin.getLoaderName(world.getLoader());
+
+        if (source != null) {
+            marker.setProperty(MARKER_SOURCE, source);
+        }
+
+        for (Map.Entry<String, Object> property : world.getPropertyMap().toMap().entrySet()) {
+            Object value = property.getValue();
+            String type = value instanceof String ? "s" : value instanceof Byte ? "b" : "i";
+            marker.setProperty(MARKER_PROPERTY + property.getKey(), type + value);
+        }
+
+        return marker;
+    }
+
+    private static SlimePropertyMap readProperties(Properties marker) {
+        Map<String, Object> values = new LinkedHashMap<>();
+
+        for (String key : marker.stringPropertyNames()) {
+            if (key.startsWith(MARKER_PROPERTY)) {
+                String value = marker.getProperty(key);
+                String content = value.substring(1);
+                values.put(key.substring(MARKER_PROPERTY.length()), value.charAt(0) == 's' ? content
+                        : value.charAt(0) == 'b' ? (Object) Byte.valueOf(content) : (Object) Integer.valueOf(content));
+            }
+        }
+
+        return SlimePropertyMap.fromMap(values);
+    }
+
+    /**
+     * Takes care of the folders left behind by the previous run. The ones of worlds which are still
+     * loaded, because the plugin was reloaded, are taken over. All others are removed.
+     */
+    public void handleLeftovers() {
+        for (File root : findManagedFolders()) {
+            try {
+                Properties marker = WorldFolder.readMarker(root);
+                String name = marker.getProperty(MARKER_NAME);
+                World bukkitWorld = Bukkit.getWorld(name);
+                boolean readOnly = Boolean.parseBoolean(marker.getProperty(MARKER_READ_ONLY));
+
+                if (bukkitWorld != null) {
+                    adopt(name, bukkitWorld, readOnly, marker);
+                } else if (readOnly || Boolean.parseBoolean(marker.getProperty(MARKER_STORED))) {
+                    deleteFolder(root);
+                } else {
+                    plugin.getLogger().warning("The server was not stopped correctly while world " + name + " was loaded.");
+                    moveToRecovery(root, name);
+                }
+            } catch (IOException | RuntimeException ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to handle the folder " + root, ex);
+            }
+        }
+    }
+
+    private List<File> findManagedFolders() {
+        List<File> roots = new ArrayList<>();
+        File[] folders = layout.getRoot("any").getParentFile().listFiles(File::isDirectory);
+
+        if (folders != null) {
+            for (File folder : folders) {
+                if (WorldFolder.isManaged(folder)) {
+                    roots.add(folder);
+                }
+            }
+        }
+
+        return roots;
+    }
+
+    private void adopt(String name, World bukkitWorld, boolean readOnly, Properties marker) throws IOException {
+        SlimePropertyMap properties = readProperties(marker);
+        WorldFolder folder = createFolder(name, bukkitWorld.getEnvironment());
+        String source = marker.getProperty(MARKER_SOURCE);
+        SlimeLoader loader = source == null ? null : plugin.getLoader(source);
+        boolean locked = false;
+
+        if (!readOnly && loader != null) {
+            try {
+                loader.loadWorld(name, false); // Locks it again
+                locked = true;
+            } catch (IOException | SlimeException ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to lock world " + name + " again, so its changes will no longer be stored!", ex);
+            }
+        }
+
+        WorldSnapshot snapshot = folder.capture().parse(dataVersion, new LinkedHashMap<>(), plugin.getSettings().isPruneEmptyChunks());
+        SlimeWorldImpl world = new SlimeWorldImpl(name, loader, snapshot, properties, readOnly || !locked, locked, plugin.getSettings().getCompressionLevel());
+        folder.writeMarker(createMarker(world, false));
+        active.put(key(name), new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder));
+        plugin.remember(world);
+        plugin.getLogger().info("World " + name + " was already loaded, taking it over.");
+    }
+
+    private void moveToRecovery(File root, String worldName) {
+        File target = new File(plugin.getDataFolder(), "recovery/" + worldName + "-" + System.currentTimeMillis());
+
+        try {
+            Files.createDirectories(target.getParentFile().toPath());
+            Files.move(root.toPath(), target.toPath());
+            plugin.getLogger().warning("Its most recent files were moved to " + target.getPath()
+                    + ". If the stored version of the world is missing changes, import that folder.");
+        } catch (IOException ex) {
+            plugin.getLogger().log(Level.SEVERE, "Failed to move " + root + " to " + target + ". Please move it yourself before loading the world again.", ex);
+        }
+    }
+
+    private void deleteFolder(File root) {
+        try {
+            WorldFolder.markStored(root);
+        } catch (IOException ignored) { // Only matters if the folder can't be deleted either, which is logged below
+        }
+
+        for (int attempt = 1; ; attempt++) {
+            try {
+                WorldFolder.delete(root);
+                return;
+            } catch (IOException ex) {
+                // Windows can keep files locked for a bit after they have been closed
+                if (attempt == 5) {
+                    plugin.getLogger().log(Level.WARNING, "Failed to delete " + root + ". It will be deleted later.", ex);
+                    return;
+                }
+
+                try {
+                    Thread.sleep(50L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+    }
+}
