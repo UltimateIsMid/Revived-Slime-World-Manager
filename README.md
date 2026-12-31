@@ -1,10 +1,20 @@
-# Revived Slime World Manager
+<p align="center">
+  <img src="docs/banner.svg" alt="Revived Slime World Manager: whole worlds in one small file" width="100%">
+</p>
 
-[![Servers and players using this plugin](https://bstats.org/signatures/bukkit/Revived%20Slime%20World%20Manager.svg)](https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383)
+<p align="center">
+  <img src="https://img.shields.io/badge/Minecraft-1.8_to_26.3-3fa45b" alt="Minecraft 1.8 to 26.3">
+  <img src="https://img.shields.io/badge/server-Spigot_%7C_Paper-444c56" alt="Spigot and Paper">
+  <img src="https://img.shields.io/badge/Java-8+-b07219" alt="Java 8 or newer">
+  <a href="https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383"><img src="https://img.shields.io/bstats/servers/36383?label=servers&color=3fa45b" alt="Servers using this plugin"></a>
+  <a href="https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383"><img src="https://img.shields.io/bstats/players/36383?label=players&color=3fa45b" alt="Players on those servers"></a>
+</p>
 
 A plugin that keeps whole worlds in one small file or a database, and creates, loads, clones and unloads them
 while the server is running. One jar works on **Spigot and Paper from 1.8 to 26.3**. It is a normal plugin:
 no server fork, no patched server jar and no Java agent.
+
+**[Download the latest release](https://github.com/UltimateIsMid/Revived-Slime-World-Manager/releases/latest)**
 
 It continues [Advanced Slime World Manager](https://github.com/Paul19988/Advanced-Slime-World-Manager) by Paul19988,
 which is based on [Slime World Manager](https://github.com/Grinderwolf/Slime-World-Manager) by Grinderwolf. The upstream
@@ -27,8 +37,12 @@ and once it is unloaded the folder is deleted.
 - **Supports many versions with one jar**, and custom server builds that keep the Bukkit API and the usual world format.
 - **Worlds are upgraded by the server itself**, so a world stored on 1.8 can be loaded on 26.3. As with every
   Minecraft world, there is no way back to an older version. Trying to do so is refused.
+- **It's made for small worlds**, such as lobbies, minigame maps and islands. A world is always loaded and stored as a
+  whole, so big survival worlds need a lot of memory and can make the server lag whenever they're stored.
 - **Loaded worlds use some disk space.** They are not purely held in memory like in ASWM, so worlds are written to
   the disk when they load, and the server's own chunk saving still applies.
+- **Copies are cheap.** All copies of a template share its data, so opening the same arena many times doesn't read it
+  from scratch each time.
 - **The main world** (`level-name`) can't be a slime world, because the server loads it before any plugin.
 - **Only existing chunks are stored.** Everything else is empty; there is no terrain generation.
 - Player data, maps, scoreboards and the like belong to the main world and aren't part of a slime world.
@@ -107,7 +121,7 @@ Changes to a `readOnly` world are lost once it is unloaded.
 
 ### After a crash
 
-Worlds are stored every five minutes, when they are unloaded and when the server stops. If the server crashes, the
+Worlds that have changed are stored every five minutes, when they are unloaded and when the server stops. If the server crashes, the
 temporary folder of each loaded world is moved to `plugins/SlimeWorldManager/recovery` on the next start. If the stored
 version misses something, import that folder under a new name.
 
@@ -132,7 +146,7 @@ The plugin name, folder, permissions and `worlds.yml` stay the same, so replace 
 ## API
 
 The API isn't on a public Maven repository. Run `./gradlew :api:publishToMavenLocal`, add `mavenLocal()` and depend on
-`com.grinderwolf:slimeworldmanager-api:3.0.1` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
+`com.grinderwolf:slimeworldmanager-api:3.0.2` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
 to your `plugin.yml`.
 
 ```java
@@ -143,7 +157,7 @@ SlimePropertyMap properties = new SlimePropertyMap();
 properties.setValue(SlimeProperties.SPAWN_Y, 64);
 properties.setValue(SlimeProperties.DIFFICULTY, "normal");
 
-// Reads the world in the background, then generates it without unpacking it on the main thread
+// Load a template once and keep it. Every copy shares its data, and is generated without writing files on the main thread
 swm.asyncLoadWorld(loader, "arena", true, properties).thenAccept(loaded ->
         loaded.ifPresent(arena -> swm.asyncGenerateWorld(arena.clone("arena-1")).thenAccept(world -> {
             // world is an Optional<World>
