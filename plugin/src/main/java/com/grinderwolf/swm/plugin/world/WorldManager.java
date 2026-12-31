@@ -5,6 +5,7 @@ import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.properties.SlimeProperties;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
 import com.grinderwolf.swm.plugin.SWMPlugin;
+import com.grinderwolf.swm.plugin.format.RegionIndex;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
 import com.grinderwolf.swm.plugin.server.ChunkFlusher;
 import com.grinderwolf.swm.plugin.server.ServerVersion;
@@ -56,12 +57,32 @@ public final class WorldManager implements Listener {
         private final WorldFolder folder;
         /** Set while the world is unloaded by this class, which then takes care of everything by itself. */
         private boolean unloading;
+        /** Whether an automatic save of this world isn't done yet. Only used on the main thread. */
+        private boolean saving;
+        /** What the data source contains, or null if that's not known. */
+        private volatile Stored stored;
 
         private ActiveWorld(SlimeWorldImpl world, World bukkitWorld, Object handle, WorldFolder folder) {
             this.world = world;
             this.bukkitWorld = bukkitWorld;
             this.handle = handle;
             this.folder = folder;
+        }
+    }
+
+    /** Describes a stored state of a world, to find out whether there's anything new to store. */
+    private static final class Stored {
+
+        private final RegionIndex index;
+        private final Map<String, Object> extra;
+
+        private Stored(RegionIndex index, Map<String, Object> extra) {
+            this.index = index;
+            this.extra = extra;
+        }
+
+        private boolean isUnchanged(RegionIndex newIndex, Map<String, Object> newExtra) {
+            return extra.equals(newExtra) && index.isUnchanged(newIndex);
         }
     }
 
@@ -84,6 +105,13 @@ public final class WorldManager implements Listener {
 
     public WorldLayout getLayout() {
         return layout;
+    }
+
+    /**
+     * Returns whether this server can load chunks bigger than 1 MiB.
+     */
+    public boolean supportsExternalChunks() {
+        return dataVersion >= ServerVersion.V1_15;
     }
 
     private static String key(String worldName) {
@@ -116,11 +144,10 @@ public final class WorldManager implements Listener {
             }
 
             World.Environment environment = getEnvironment(world.getPropertyMap());
-            WorldSnapshot snapshot = world.getSnapshot();
-            Object id = snapshot.getExtra().get(SlimeWorldImpl.UUID_KEY);
+            Object id = world.getExtra().get(SlimeWorldImpl.UUID_KEY);
             UUID uuid = world.isPersistent() && id instanceof String ? UUID.fromString((String) id) : null;
 
-            createFolder(name, environment).create(snapshot, createMarker(world, false), uuid, dataVersion >= ServerVersion.V1_15);
+            createFolder(name, environment).create(world.getFiles(supportsExternalChunks()), createMarker(world, false), uuid);
         } catch (IOException | RuntimeException ex) {
             busy.remove(key(name));
             throw ex;
@@ -185,8 +212,18 @@ public final class WorldManager implements Listener {
                 throw new IllegalStateException("The server refused to create world " + world.getName());
             }
 
-            active.put(key(world.getName()), new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder));
+            ActiveWorld activeWorld = new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder);
+            active.put(key(world.getName()), activeWorld);
             applyProperties(world, bukkitWorld);
+
+            try {
+                Map<String, Map<String, byte[]>> files = world.getFiles(supportsExternalChunks());
+                activeWorld.stored = new Stored(RegionIndex.of(files), world.getComparable(captureExtra(activeWorld)));
+                world.releaseChunks(files);
+            } catch (IOException ex) { // Only means that more memory is used and that it's stored once more than necessary
+                plugin.getLogger().log(Level.WARNING, "Failed to release the chunks of world " + world.getName(), ex);
+            }
+
             return bukkitWorld;
         } catch (RuntimeException ex) {
             if (Bukkit.getWorld(world.getName()) == null) {
@@ -201,7 +238,7 @@ public final class WorldManager implements Listener {
 
     private void applyProperties(SlimeWorldImpl world, World bukkitWorld) {
         SlimePropertyMap properties = world.getPropertyMap();
-        WorldState.apply(bukkitWorld, world.getSnapshot().getExtra().get(SlimeWorldImpl.STATE));
+        WorldState.apply(bukkitWorld, world.getExtra().get(SlimeWorldImpl.STATE));
 
         bukkitWorld.setAutoSave(!world.isReadOnly());
         bukkitWorld.setDifficulty(Difficulty.valueOf(properties.getValue(SlimeProperties.DIFFICULTY).toUpperCase(Locale.ROOT)));
@@ -246,7 +283,7 @@ public final class WorldManager implements Listener {
      * Collects what the server doesn't store inside chunks.
      */
     private Map<String, Object> captureExtra(ActiveWorld world) {
-        Map<String, Object> extra = new LinkedHashMap<>(world.world.getSnapshot().getExtra());
+        Map<String, Object> extra = new LinkedHashMap<>(world.world.getExtra());
         extra.put(SlimeWorldImpl.UUID_KEY, world.bukkitWorld.getUID().toString());
         extra.put(SlimeWorldImpl.STATE, WorldState.capture(world.bukkitWorld));
         return extra;
@@ -276,11 +313,13 @@ public final class WorldManager implements Listener {
         try {
             flusher.save(world.bukkitWorld, world.folder.getDimension());
             WorldFolder.Capture capture = world.folder.capture();
+            RegionIndex index = capture.index();
             Map<String, Object> extra = captureExtra(world);
 
             storage.execute(() -> {
                 try {
                     store(world, capture, extra, force);
+                    world.stored = new Stored(index, world.world.getComparable(extra));
                     future.complete(null);
                 } catch (Exception | OutOfMemoryError ex) {
                     future.completeExceptionally(ex);
@@ -305,15 +344,94 @@ public final class WorldManager implements Listener {
             }
 
             Bukkit.getScheduler().runTaskLater(plugin, () -> {
-                if (active.get(key(world.world.getName())) == world) {
-                    save(world.world.getName(), false).whenComplete((result, ex) -> {
-                        if (ex != null) {
-                            plugin.getLogger().log(Level.SEVERE, "Failed to save world " + world.world.getName() + ", trying again later", ex);
-                        }
-                    });
+                if (active.get(key(world.world.getName())) == world && !world.saving) {
+                    try {
+                        autoSave(world);
+                    } catch (IOException ex) {
+                        logFailedSave(world, ex);
+                    }
                 }
             }, delay);
             delay += 20;
+        }
+    }
+
+    private void logFailedSave(ActiveWorld world, Throwable ex) {
+        plugin.getLogger().log(Level.SEVERE, "Failed to save world " + world.world.getName() + ", trying again later", ex);
+    }
+
+    /**
+     * Stores a world if it has changed. Unlike {@link #save(String, boolean)}, its files are read in the background.
+     */
+    private void autoSave(ActiveWorld world) throws IOException {
+        Map<String, Object> extra = captureExtra(world);
+        Map<String, Object> comparable = world.world.getComparable(extra);
+        Stored stored = world.stored;
+
+        // Without loaded chunks there's nothing to flush
+        if (stored != null && world.bukkitWorld.getLoadedChunks().length == 0 && stored.isUnchanged(world.folder.index(), comparable)) {
+            return;
+        }
+
+        flusher.save(world.bukkitWorld, world.folder.getDimension());
+        RegionIndex index = world.folder.index();
+
+        if (stored != null && stored.isUnchanged(index, comparable)) {
+            return;
+        }
+
+        world.saving = true;
+        storage.execute(() -> {
+            WorldSnapshot snapshot = null;
+
+            try {
+                WorldFolder.Capture capture = world.folder.capture();
+
+                // The server can write chunks at any time. If it did, the files that were read may not belong together
+                if (index.isSame(capture.index()) && index.isSame(world.folder.index())) {
+                    snapshot = capture.parse(dataVersion, extra, plugin.getSettings().isPruneEmptyChunks());
+                }
+            } catch (IOException | RuntimeException ignored) { // A chunk was being written. If not, it fails again below
+            } catch (OutOfMemoryError ex) {
+                logFailedSave(world, ex);
+                finishAutoSave(world, false);
+                return;
+            }
+
+            if (snapshot != null) {
+                try {
+                    world.world.store(snapshot, false);
+                    world.stored = new Stored(index, comparable);
+                } catch (Exception | OutOfMemoryError ex) {
+                    logFailedSave(world, ex);
+                }
+            }
+
+            finishAutoSave(world, snapshot == null);
+        });
+    }
+
+    /**
+     * @param retry whether to save the world again without letting the server do anything in the meantime.
+     */
+    private void finishAutoSave(ActiveWorld world, boolean retry) {
+        if (!plugin.isEnabled()) {
+            return; // All worlds are stored when the plugin is disabled
+        }
+
+        try {
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                world.saving = false;
+
+                if (retry && active.get(key(world.world.getName())) == world) {
+                    save(world.world.getName(), false).whenComplete((result, ex) -> {
+                        if (ex != null) {
+                            logFailedSave(world, ex);
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException ignored) { // The plugin was disabled right now
         }
     }
 
@@ -612,7 +730,9 @@ public final class WorldManager implements Listener {
         }
 
         WorldSnapshot snapshot = folder.capture().parse(dataVersion, new LinkedHashMap<>(), plugin.getSettings().isPruneEmptyChunks());
-        SlimeWorldImpl world = new SlimeWorldImpl(name, loader, snapshot, properties, readOnly || !locked, locked, plugin.getSettings().getCompressionLevel());
+        SlimeWorldImpl world = new SlimeWorldImpl(name, loader, snapshot, properties, readOnly || !locked, locked,
+                plugin.getSettings().getCompressionLevel(), plugin.getSnapshotCache());
+        world.releaseChunks(loader == null ? snapshot.pack(supportsExternalChunks()) : null);
         folder.writeMarker(createMarker(world, false));
         active.put(key(name), new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder));
         plugin.remember(world);

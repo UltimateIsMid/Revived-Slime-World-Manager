@@ -1,10 +1,12 @@
 package com.grinderwolf.swm.plugin.world;
 
+import com.grinderwolf.swm.api.exceptions.SlimeException;
 import com.grinderwolf.swm.api.exceptions.WorldAlreadyExistsException;
 import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.SlimeWorld;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
 import com.grinderwolf.swm.plugin.format.Nbt;
+import com.grinderwolf.swm.plugin.format.SnapshotCache;
 import com.grinderwolf.swm.plugin.format.SnapshotCodec;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
 
@@ -31,13 +33,20 @@ public final class SlimeWorldImpl implements SlimeWorld {
     private final int compressionLevel;
     private volatile SlimeLoader loader;
     private volatile boolean locked;
+    private final SnapshotCache cache;
+    /** Everything but the chunks, which stays available while the world is part of the server. */
+    private volatile Map<String, Object> extra;
+    private volatile int dataVersion, chunkCount;
+    /** The chunks, or null once the server has them. */
     private volatile WorldSnapshot snapshot;
+    /** What replaces the snapshot of a world that isn't stored anywhere. It's smaller, and shared with its template. */
+    private volatile Map<String, Map<String, byte[]>> files;
 
     /** A digest of what was stored last, so that worlds which didn't change aren't stored again. Guarded by this. */
     private byte[] lastDigest;
 
     public SlimeWorldImpl(String name, SlimeLoader loader, WorldSnapshot snapshot, SlimePropertyMap properties,
-                          boolean readOnly, boolean locked, int compressionLevel) {
+                          boolean readOnly, boolean locked, int compressionLevel, SnapshotCache cache) {
         checkName(name);
         this.name = name;
         this.loader = loader;
@@ -45,7 +54,15 @@ public final class SlimeWorldImpl implements SlimeWorld {
         this.readOnly = readOnly;
         this.locked = locked;
         this.compressionLevel = compressionLevel;
+        this.cache = cache;
         this.snapshot = snapshot;
+        describe(snapshot);
+    }
+
+    private void describe(WorldSnapshot snapshot) {
+        extra = snapshot.getExtra();
+        dataVersion = snapshot.getDataVersion();
+        chunkCount = snapshot.getChunks(WorldSnapshot.REGION).size();
     }
 
     /**
@@ -111,16 +128,59 @@ public final class SlimeWorldImpl implements SlimeWorld {
 
     @Override
     public int getDataVersion() {
-        return snapshot.getDataVersion();
+        return dataVersion;
     }
 
     @Override
     public int getChunkCount() {
-        return snapshot.getChunks(WorldSnapshot.REGION).size();
+        return chunkCount;
     }
 
-    public WorldSnapshot getSnapshot() {
-        return snapshot;
+    Map<String, Object> getExtra() {
+        return extra;
+    }
+
+    /**
+     * Returns the world as it was when it was last stored. That takes a while if the world is part of the server,
+     * because its chunks aren't kept in memory a second time.
+     */
+    public WorldSnapshot getSnapshot() throws IOException {
+        WorldSnapshot current = snapshot;
+
+        if (current != null) {
+            return current;
+        }
+
+        Map<String, Map<String, byte[]>> currentFiles = files;
+
+        if (currentFiles != null) {
+            return new WorldFolder.Capture(currentFiles).parse(dataVersion, extra, false);
+        }
+
+        try {
+            return cache.decode(loader, name, loader.loadWorld(name, true));
+        } catch (SlimeException ex) {
+            throw new IOException("Failed to read world " + name + " again", ex);
+        }
+    }
+
+    /**
+     * Returns the content of the region files the server is going to load.
+     */
+    Map<String, Map<String, byte[]>> getFiles(boolean externalChunks) throws IOException {
+        Map<String, Map<String, byte[]>> current = files;
+        return current != null ? current : getSnapshot().pack(externalChunks);
+    }
+
+    /**
+     * Frees the memory used by the chunks, now that the server has them.
+     */
+    void releaseChunks(Map<String, Map<String, byte[]>> packed) {
+        if (loader == null) {
+            files = packed;
+        }
+
+        snapshot = null;
     }
 
     /**
@@ -134,25 +194,29 @@ public final class SlimeWorldImpl implements SlimeWorld {
      * Serializes the current snapshot, including the current properties.
      */
     public byte[] serialize() throws IOException {
-        WorldSnapshot current = snapshot;
+        return serialize(getSnapshot());
+    }
+
+    private byte[] serialize(WorldSnapshot current) throws IOException {
         Map<String, Object> extra = new LinkedHashMap<>(current.getExtra());
         extra.put(PROPERTIES, properties.toMap());
         return SnapshotCodec.encode(current.withExtra(extra), compressionLevel);
     }
 
     /**
-     * Replaces the snapshot and stores it. Must not be called on the main thread while the server is running.
+     * Stores a new state of the world. Must not be called on the main thread while the server is running.
      *
      * @param force whether to store the world even if it has not changed.
      */
     synchronized void store(WorldSnapshot newSnapshot, boolean force) throws IOException {
-        snapshot = newSnapshot;
         byte[] digest = digest(newSnapshot);
 
         if (force || !Arrays.equals(digest, lastDigest)) {
-            loader.saveWorld(name, serialize(), locked);
+            loader.saveWorld(name, serialize(newSnapshot), locked);
             lastDigest = digest;
         }
+
+        describe(newSnapshot);
     }
 
     private byte[] digest(WorldSnapshot snapshot) throws IOException {
@@ -173,17 +237,26 @@ public final class SlimeWorldImpl implements SlimeWorld {
             digest.update((byte) 0);
         }
 
-        // The time always changes, which alone is not worth storing a world for
-        Map<String, Object> extra = new LinkedHashMap<>(snapshot.getExtra());
-        extra.put(PROPERTIES, properties.toMap());
+        return digest.digest(Nbt.write(getComparable(snapshot.getExtra())));
+    }
+
+    /**
+     * Returns everything but the chunks that is worth storing a world for. The time and the weather
+     * change all by themselves, so they're only stored along with something else.
+     */
+    Map<String, Object> getComparable(Map<String, Object> extra) {
+        Map<String, Object> result = new LinkedHashMap<>(extra);
+        result.put(PROPERTIES, properties.toMap());
 
         if (Nbt.compound(extra.get(STATE)) != null) {
             Map<String, Object> state = new LinkedHashMap<>(Nbt.compound(extra.get(STATE)));
             state.remove("time");
-            extra.put(STATE, state);
+            state.remove("storm");
+            state.remove("thundering");
+            result.put(STATE, state);
         }
 
-        return digest.digest(Nbt.write(extra));
+        return result;
     }
 
     @Override
@@ -191,7 +264,7 @@ public final class SlimeWorldImpl implements SlimeWorld {
         try {
             return clone(worldName, null);
         } catch (WorldAlreadyExistsException | IOException ex) {
-            throw new IllegalStateException(ex); // Never going to happen, as nothing is stored
+            throw new IllegalStateException(ex);
         }
     }
 
@@ -211,10 +284,11 @@ public final class SlimeWorldImpl implements SlimeWorld {
         }
 
         // Snapshots are never modified, so clones can share the chunks. The unique id must not be shared, though.
+        WorldSnapshot snapshot = getSnapshot();
         Map<String, Object> extra = new LinkedHashMap<>(snapshot.getExtra());
         extra.remove(UUID_KEY);
         SlimeWorldImpl clone = new SlimeWorldImpl(worldName, loader, snapshot.withExtra(extra), properties.copy(),
-                loader == null, loader != null && lock, compressionLevel);
+                loader == null, loader != null && lock, compressionLevel, cache);
 
         if (loader != null) {
             loader.saveWorld(worldName, clone.serialize(), lock);

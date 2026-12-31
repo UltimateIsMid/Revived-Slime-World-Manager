@@ -2,6 +2,7 @@ package com.grinderwolf.swm.plugin.format;
 
 import com.grinderwolf.swm.api.exceptions.CorruptedWorldException;
 import com.grinderwolf.swm.api.exceptions.NewerFormatException;
+import com.grinderwolf.swm.plugin.loaders.FileLoader;
 import net.jpountz.lz4.LZ4BlockOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -9,6 +10,8 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -175,6 +178,43 @@ class FormatTest {
         // Layouts of future versions must never be mistaken for empty chunks
         assertFalse(isEmpty(compound("something", 1)));
         assertFalse(isEmpty(compound("xPos", 0, "sections", list(compound("blocks_v2", 1)))));
+    }
+
+    @Test
+    void indexNoticesWrittenChunks(@TempDir File folder) throws IOException {
+        WorldSnapshot snapshot = snapshot();
+        Map<String, Map<String, byte[]>> files = snapshot.pack(true);
+        assertSame(files, snapshot.withExtra(compound()).pack(true));
+
+        for (Map.Entry<String, Map<String, byte[]>> entry : files.entrySet()) {
+            RegionFolder.write(new File(folder, entry.getKey()), entry.getValue());
+        }
+
+        RegionIndex index = RegionIndex.of(files);
+        assertTrue(index.isUnchanged(RegionIndex.read(folder)));
+
+        // Written right now, so another write within the same second would look the same
+        File region = new File(folder, "region/r.-2.2.mca");
+        byte[] content = Files.readAllBytes(region.toPath());
+        int chunk = (-33 & 31) + (70 & 31) * 32;
+        ByteBuffer.wrap(content).putInt(4096 + chunk * 4, (int) (System.currentTimeMillis() / 1000L) + 1);
+        Files.write(region.toPath(), content);
+        RegionIndex newer = RegionIndex.read(folder);
+        assertFalse(index.isUnchanged(newer));
+        assertTrue(newer.isSame(RegionIndex.read(folder)));
+        assertFalse(newer.isUnchanged(RegionIndex.read(folder)));
+    }
+
+    @Test
+    void templatesAreShared(@TempDir File folder) throws Exception {
+        FileLoader loader = new FileLoader(folder);
+        SnapshotCache cache = new SnapshotCache();
+        byte[] first = SnapshotCodec.encode(snapshot(), 3);
+        WorldSnapshot shared = cache.decode(loader, "world", first);
+        assertSame(shared, cache.decode(loader, "world", first.clone()));
+        assertNotSame(shared, cache.decode(loader, "other", first));
+        assertEquals(7, cache.decode(loader, "world", SnapshotCodec.encode(new WorldSnapshot(7, compound()), 3)).getDataVersion());
+        loader.close();
     }
 
     private static boolean isEmpty(Map<String, Object> chunk) throws IOException {

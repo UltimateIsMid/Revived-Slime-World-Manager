@@ -1,5 +1,6 @@
 package com.grinderwolf.swm.plugin.format;
 
+import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.SortedMap;
@@ -18,8 +19,16 @@ public final class WorldSnapshot {
     private final int dataVersion;
     private final Map<String, Object> extra;
     private final Map<String, SortedMap<Long, byte[]>> folders = new LinkedHashMap<>();
+    /** The chunks as region files, once they've been needed. The array is shared by all snapshots with the same chunks. */
+    private final Map<String, Map<String, byte[]>>[] packed;
 
+    @SuppressWarnings("unchecked")
     public WorldSnapshot(int dataVersion, Map<String, Object> extra) {
+        this(dataVersion, extra, new Map[1]);
+    }
+
+    private WorldSnapshot(int dataVersion, Map<String, Object> extra, Map<String, Map<String, byte[]>>[] packed) {
+        this.packed = packed;
         this.dataVersion = dataVersion;
         this.extra = extra;
 
@@ -44,9 +53,31 @@ public final class WorldSnapshot {
      * Returns a snapshot with the same chunks, but different extra data.
      */
     public WorldSnapshot withExtra(Map<String, Object> newExtra) {
-        WorldSnapshot copy = new WorldSnapshot(dataVersion, newExtra);
+        WorldSnapshot copy = new WorldSnapshot(dataVersion, newExtra, packed);
         copy.folders.putAll(folders);
         return copy;
+    }
+
+    /**
+     * Returns the content of all region files, by the name of the folder and then the name of the file. The result
+     * is remembered, so only the first call takes a while. The chunks must not be changed anymore afterwards.
+     *
+     * @param externalChunks whether the server supports chunks bigger than 1 MiB (1.15+).
+     */
+    public Map<String, Map<String, byte[]>> pack(boolean externalChunks) throws IOException {
+        synchronized (packed) {
+            if (packed[0] == null) {
+                Map<String, Map<String, byte[]>> files = new LinkedHashMap<>();
+
+                for (String folder : FOLDERS) {
+                    files.put(folder, RegionFolder.pack(folders.get(folder), externalChunks));
+                }
+
+                packed[0] = files;
+            }
+
+            return packed[0];
+        }
     }
 
     public static long key(int x, int z) {

@@ -10,6 +10,7 @@ import com.grinderwolf.swm.plugin.commands.SwmCommand;
 import com.grinderwolf.swm.plugin.config.Settings;
 import com.grinderwolf.swm.plugin.config.WorldData;
 import com.grinderwolf.swm.plugin.config.WorldsConfig;
+import com.grinderwolf.swm.plugin.format.SnapshotCache;
 import com.grinderwolf.swm.plugin.format.SnapshotCodec;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
 import com.grinderwolf.swm.plugin.loaders.Loaders;
@@ -45,6 +46,7 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
     private static final int BSTATS_ID = 36383;
 
     private final Map<String, SlimeWorldImpl> loadedWorlds = new ConcurrentHashMap<>();
+    private final SnapshotCache snapshotCache = new SnapshotCache();
     private volatile Settings settings;
     private WorldsConfig worldsConfig;
     private Loaders loaders;
@@ -199,6 +201,10 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         return ex.getClass().getSimpleName() + (ex.getMessage() == null ? "" : ": " + ex.getMessage());
     }
 
+    public SnapshotCache getSnapshotCache() {
+        return snapshotCache;
+    }
+
     public Settings getSettings() {
         return settings;
     }
@@ -266,14 +272,17 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         boolean success = false;
 
         try {
-            WorldSnapshot snapshot = SnapshotCodec.decode(worldName, data);
+            // Worlds that can be changed are only loaded once, so there's nothing to share
+            WorldSnapshot snapshot = readOnly ? snapshotCache.decode(loader, worldName, data) : SnapshotCodec.decode(worldName, data);
 
             if (snapshot.getDataVersion() > dataVersion) {
                 throw new NewerFormatException("Minecraft data version " + snapshot.getDataVersion() + ", while this server uses " + dataVersion);
             }
 
             SlimeWorldImpl world = new SlimeWorldImpl(worldName, loader, snapshot, SlimeWorldImpl.mergeProperties(snapshot, propertyMap),
-                    readOnly, !readOnly, settings.getCompressionLevel());
+                    readOnly, !readOnly, settings.getCompressionLevel(), snapshotCache);
+            // Worlds are often read in the background but generated on the main thread, so do the slow part already
+            snapshot.pack(worldManager.supportsExternalChunks());
             success = true;
             return world;
         } finally {
@@ -295,7 +304,7 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         }
 
         SlimeWorldImpl world = new SlimeWorldImpl(worldName, loader, new WorldSnapshot(dataVersion, new LinkedHashMap<>()),
-                propertyMap.copy(), readOnly, !readOnly, settings.getCompressionLevel());
+                propertyMap.copy(), readOnly, !readOnly, settings.getCompressionLevel(), snapshotCache);
         loader.saveWorld(worldName, world.serialize(), !readOnly);
         remember(world);
         return world;

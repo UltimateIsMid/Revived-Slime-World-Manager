@@ -2,6 +2,7 @@ package com.grinderwolf.swm.plugin.world;
 
 import com.grinderwolf.swm.plugin.format.ChunkInspector;
 import com.grinderwolf.swm.plugin.format.RegionFolder;
+import com.grinderwolf.swm.plugin.format.RegionIndex;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
 
 import java.io.DataOutputStream;
@@ -91,7 +92,7 @@ public final class WorldFolder {
     /**
      * Creates the folder and fills it with the chunks of a world.
      */
-    void create(WorldSnapshot snapshot, Properties marker, UUID worldId, boolean externalChunks) throws IOException {
+    void create(Map<String, Map<String, byte[]>> files, Properties marker, UUID worldId) throws IOException {
         if (root.exists()) {
             if (!isManaged(root)) {
                 throw new IOException(describeConflict(root));
@@ -109,11 +110,9 @@ public final class WorldFolder {
         Files.createDirectories(root.toPath());
         writeMarker(marker);
 
-        for (String folder : WorldSnapshot.FOLDERS) {
-            SortedMap<Long, byte[]> chunks = snapshot.getChunks(folder);
-
-            if (!chunks.isEmpty()) {
-                RegionFolder.write(new File(dimension, folder), chunks, externalChunks);
+        for (Map.Entry<String, Map<String, byte[]>> folder : files.entrySet()) {
+            if (!folder.getValue().isEmpty()) {
+                RegionFolder.write(new File(dimension, folder.getKey()), folder.getValue());
             }
         }
 
@@ -130,6 +129,13 @@ public final class WorldFolder {
      */
     Capture capture() throws IOException {
         return new Capture(dimension);
+    }
+
+    /**
+     * Reads which chunks the region files contain and when they were written.
+     */
+    RegionIndex index() throws IOException {
+        return RegionIndex.read(dimension);
     }
 
     static void delete(File folder) throws IOException {
@@ -172,12 +178,22 @@ public final class WorldFolder {
      */
     public static final class Capture {
 
-        private final Map<String, Map<String, byte[]>> folders = new HashMap<>();
+        private final Map<String, Map<String, byte[]>> folders;
+
+        Capture(Map<String, Map<String, byte[]>> folders) {
+            this.folders = folders;
+        }
 
         public Capture(File dimension) throws IOException {
+            folders = new HashMap<>();
+
             for (String folder : WorldSnapshot.FOLDERS) {
                 folders.put(folder, RegionFolder.capture(new File(dimension, folder)));
             }
+        }
+
+        RegionIndex index() {
+            return RegionIndex.of(folders);
         }
 
         /**

@@ -6,7 +6,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.HashMap;
@@ -27,6 +26,7 @@ public final class RegionFolder {
 
     private static final Pattern REGION_NAME = Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
     private static final int SECTOR = 4096;
+    static final int HEADER = 2 * SECTOR;
     private static final int EXTERNAL = 128;
 
     private RegionFolder() {
@@ -70,7 +70,7 @@ public final class RegionFolder {
             byte[] region = entry.getValue();
             ByteBuffer buffer = ByteBuffer.wrap(region);
 
-            if (region.length < 2 * SECTOR) {
+            if (region.length < HEADER) {
                 continue; // Only partially created, so it does not contain any chunks
             }
 
@@ -150,7 +150,28 @@ public final class RegionFolder {
      * @param externalChunks whether the server supports chunks bigger than 1 MiB (1.15+).
      */
     public static void write(File folder, SortedMap<Long, byte[]> chunks, boolean externalChunks) throws IOException {
+        write(folder, pack(chunks, externalChunks));
+    }
+
+    /**
+     * Writes files created by {@link #pack(SortedMap, boolean)}.
+     */
+    public static void write(File folder, Map<String, byte[]> files) throws IOException {
         Files.createDirectories(folder.toPath());
+
+        for (Map.Entry<String, byte[]> file : files.entrySet()) {
+            Files.write(new File(folder, file.getKey()).toPath(), file.getValue(), StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW);
+        }
+    }
+
+    /**
+     * Creates region files in memory. The opposite of {@link #parse(Map, boolean)}.
+     *
+     * @param externalChunks whether the server supports chunks bigger than 1 MiB (1.15+).
+     * @return the content of each file by its name.
+     */
+    public static Map<String, byte[]> pack(SortedMap<Long, byte[]> chunks, boolean externalChunks) throws IOException {
+        Map<String, byte[]> files = new HashMap<>();
         Map<Long, Map<Integer, Long>> regions = new HashMap<>();
 
         for (long key : chunks.keySet()) {
@@ -163,67 +184,65 @@ public final class RegionFolder {
 
         try {
             for (Map.Entry<Long, Map<Integer, Long>> region : regions.entrySet()) {
-                writeRegion(folder, region.getKey(), region.getValue(), chunks, externalChunks, deflater);
+                packRegion(files, region.getKey(), region.getValue(), chunks, externalChunks, deflater);
             }
         } finally {
             deflater.end();
         }
+
+        return files;
     }
 
-    private static void writeRegion(File folder, long region, Map<Integer, Long> indices, SortedMap<Long, byte[]> chunks,
-                                    boolean externalChunks, Deflater deflater) throws IOException {
-        File file = new File(folder, "r." + WorldSnapshot.keyX(region) + "." + WorldSnapshot.keyZ(region) + ".mca");
-        ByteBuffer header = ByteBuffer.allocate(2 * SECTOR);
-        int timestamp = (int) (System.currentTimeMillis() / 1000L);
+    private static void packRegion(Map<String, byte[]> files, long region, Map<Integer, Long> indices, SortedMap<Long, byte[]> chunks,
+                                   boolean externalChunks, Deflater deflater) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(HEADER + indices.size() * SECTOR);
+        out.write(new byte[HEADER], 0, HEADER);
+        ByteBuffer header = ByteBuffer.allocate(HEADER);
+        // Slightly in the past, so chunks the server writes right after this always have a different one
+        int timestamp = (int) (System.currentTimeMillis() / 1000L) - 60;
         int sector = 2;
 
-        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW)) {
-            channel.position(2 * SECTOR);
+        for (Map.Entry<Integer, Long> index : indices.entrySet()) {
+            long key = index.getValue();
+            ByteArrayOutputStream compressed = new ByteArrayOutputStream(8192);
+            deflater.reset();
 
-            for (Map.Entry<Integer, Long> index : indices.entrySet()) {
-                long key = index.getValue();
-                ByteArrayOutputStream compressed = new ByteArrayOutputStream(8192);
-                deflater.reset();
-
-                try (DeflaterOutputStream out = new DeflaterOutputStream(compressed, deflater, 8192)) {
-                    out.write(chunks.get(key));
-                }
-
-                byte[] data = compressed.toByteArray();
-                int type = 2;
-                int sectors = (data.length + 5 + SECTOR - 1) / SECTOR;
-
-                if (sectors > 255) {
-                    String name = "c." + WorldSnapshot.keyX(key) + "." + WorldSnapshot.keyZ(key) + ".mcc";
-
-                    if (!externalChunks) {
-                        throw new IOException("Chunk " + name + " is bigger than 1 MiB, which this server version does not support");
-                    }
-
-                    Files.write(new File(folder, name).toPath(), data);
-                    data = new byte[0];
-                    type |= EXTERNAL;
-                    sectors = 1;
-                }
-
-                ByteBuffer body = ByteBuffer.allocate(sectors * SECTOR);
-                body.putInt(data.length + 1).put((byte) type).put(data);
-                body.rewind();
-                writeFully(channel, body);
-
-                header.putInt(index.getKey() * 4, sector << 8 | sectors);
-                header.putInt(SECTOR + index.getKey() * 4, timestamp);
-                sector += sectors;
+            try (DeflaterOutputStream deflated = new DeflaterOutputStream(compressed, deflater, 8192)) {
+                deflated.write(chunks.get(key));
             }
 
-            channel.position(0);
-            writeFully(channel, header);
+            byte[] data = compressed.toByteArray();
+            int type = 2;
+            int sectors = (data.length + 5 + SECTOR - 1) / SECTOR;
+
+            if (sectors > 255) {
+                String name = "c." + WorldSnapshot.keyX(key) + "." + WorldSnapshot.keyZ(key) + ".mcc";
+
+                if (!externalChunks) {
+                    throw new IOException("Chunk " + name + " is bigger than 1 MiB, which this server version does not support");
+                }
+
+                files.put(name, data);
+                data = new byte[0];
+                type |= EXTERNAL;
+                sectors = 1;
+            }
+
+            ByteBuffer body = ByteBuffer.allocate(sectors * SECTOR);
+            body.putInt(data.length + 1).put((byte) type).put(data);
+            out.write(body.array(), 0, body.capacity());
+
+            header.putInt(index.getKey() * 4, sector << 8 | sectors);
+            header.putInt(SECTOR + index.getKey() * 4, timestamp);
+            sector += sectors;
         }
+
+        byte[] file = out.toByteArray();
+        System.arraycopy(header.array(), 0, file, 0, HEADER);
+        files.put("r." + WorldSnapshot.keyX(region) + "." + WorldSnapshot.keyZ(region) + ".mca", file);
     }
 
-    private static void writeFully(FileChannel channel, ByteBuffer buffer) throws IOException {
-        while (buffer.hasRemaining()) {
-            channel.write(buffer);
-        }
+    static boolean isRegion(String fileName) {
+        return REGION_NAME.matcher(fileName).matches();
     }
 }
