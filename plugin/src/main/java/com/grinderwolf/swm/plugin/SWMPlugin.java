@@ -17,6 +17,7 @@ import com.grinderwolf.swm.plugin.server.ServerVersion;
 import com.grinderwolf.swm.plugin.world.SlimeWorldImpl;
 import com.grinderwolf.swm.plugin.world.WorldImporter;
 import com.grinderwolf.swm.plugin.world.WorldManager;
+import org.bstats.bukkit.Metrics;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.configuration.InvalidConfigurationException;
@@ -40,12 +41,16 @@ import java.util.logging.Level;
 
 public class SWMPlugin extends JavaPlugin implements SlimePlugin {
 
+    /** See https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383 */
+    private static final int BSTATS_ID = 36383;
+
     private final Map<String, SlimeWorldImpl> loadedWorlds = new ConcurrentHashMap<>();
     private volatile Settings settings;
     private WorldsConfig worldsConfig;
     private Loaders loaders;
     private WorldManager worldManager;
     private BukkitTask autoSaveTask;
+    private Metrics metrics;
     private int dataVersion;
 
     public static SWMPlugin getInstance() {
@@ -79,10 +84,16 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
 
         worldManager.handleLeftovers();
         loadConfiguredWorlds();
+        metrics = new Metrics(this, BSTATS_ID);
     }
 
     @Override
     public void onDisable() {
+        if (metrics != null) {
+            metrics.shutdown();
+            metrics = null;
+        }
+
         if (worldManager == null) {
             return;
         }

@@ -1,5 +1,7 @@
 # Revived Slime World Manager
 
+[![Servers and players using this plugin](https://bstats.org/signatures/bukkit/Revived%20Slime%20World%20Manager.svg)](https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383)
+
 A plugin that keeps whole worlds in one small file or a database, and creates, loads, clones and unloads them
 while the server is running. One jar works on **Spigot and Paper from 1.8 to 26.3**. It is a normal plugin:
 no server fork, no patched server jar and no Java agent.
@@ -10,7 +12,7 @@ project moved on to AdvancedSlimePaper, a server fork. This one is for people wh
 
 ## Installation
 
-1. Download `Revived-Slime-World-Manager-3.0.0.jar` from the [releases](../../releases) and put it into `plugins`.
+1. Download the newest jar from the [releases](../../releases) and put it into `plugins`.
    Remove any older SWM or ASWM jar, along with its `slimeworldmanager-classmodifier` Java agent.
 2. Start the server.
 3. Create a world with `/swm create lobby file`, and visit it with `/swm goto lobby`.
@@ -109,6 +111,12 @@ Worlds are stored every five minutes, when they are unloaded and when the server
 temporary folder of each loaded world is moved to `plugins/SlimeWorldManager/recovery` on the next start. If the stored
 version misses something, import that folder under a new name.
 
+### Metrics
+
+The plugin sends anonymous statistics, such as the number of players and the server version, to
+[bStats](https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383). To turn that off for every plugin on
+your server, set `enabled: false` inside `plugins/bStats/config.yml`.
+
 ## Coming from SWM or ASWM
 
 The plugin name, folder, permissions and `worlds.yml` stay the same, so replace the jar and start the server.
@@ -116,7 +124,7 @@ The plugin name, folder, permissions and `worlds.yml` stay the same, so replace 
 
 - `.slime` files made by SWM and ASWM (format version 1 to 9) can be loaded. Files made by AdvancedSlimePaper (version 10
   and up) can't.
-- `/swm debug` and bStats are gone.
+- `/swm debug` is gone.
 - Plugins that only use `SlimePlugin`, `SlimeLoader`, the events and the properties should work after being checked
   against the new API. The classes that exposed chunks as NBT (`SlimeChunk`, `SlimeChunkSection` and flow-nbt) and the
   deprecated `SlimeWorld.SlimeProperties` have been removed; use `SlimeProperties` and `SlimePropertyMap` instead.
@@ -124,7 +132,7 @@ The plugin name, folder, permissions and `worlds.yml` stay the same, so replace 
 ## API
 
 The API isn't on a public Maven repository. Run `./gradlew :api:publishToMavenLocal`, add `mavenLocal()` and depend on
-`com.grinderwolf:slimeworldmanager-api:3.0.0` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
+`com.grinderwolf:slimeworldmanager-api:3.0.1` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
 to your `plugin.yml`.
 
 ```java
