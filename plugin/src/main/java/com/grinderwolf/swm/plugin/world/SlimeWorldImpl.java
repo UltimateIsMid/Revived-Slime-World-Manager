@@ -4,7 +4,9 @@ import com.grinderwolf.swm.api.exceptions.SlimeException;
 import com.grinderwolf.swm.api.exceptions.WorldAlreadyExistsException;
 import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.SlimeWorld;
+import com.grinderwolf.swm.api.world.properties.SlimeProperties;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
+import com.grinderwolf.swm.plugin.config.Messages;
 import com.grinderwolf.swm.plugin.format.Nbt;
 import com.grinderwolf.swm.plugin.format.SnapshotCache;
 import com.grinderwolf.swm.plugin.format.SnapshotCodec;
@@ -18,6 +20,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongPredicate;
 import java.util.regex.Pattern;
 
 public final class SlimeWorldImpl implements SlimeWorld {
@@ -25,7 +28,8 @@ public final class SlimeWorldImpl implements SlimeWorld {
     /** Keys of the extra data stored next to the chunks. */
     static final String PROPERTIES = "properties", UUID_KEY = "uuid", STATE = "state";
 
-    private static final Pattern VALID_NAME = Pattern.compile("[A-Za-z0-9_.-]*[A-Za-z0-9_-][A-Za-z0-9_.-]*");
+    /** One or more parts separated by slashes, none of which consists of nothing but dots. */
+    private static final Pattern VALID_NAME = Pattern.compile("(?:\\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)(?:/\\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)*");
 
     private final String name;
     private final SlimePropertyMap properties;
@@ -66,13 +70,13 @@ public final class SlimeWorldImpl implements SlimeWorld {
     }
 
     /**
-     * World names are used as file names, so they can't be allowed to point somewhere else.
+     * World names are used as file names, so they can't be allowed to point somewhere else. Slashes put them into sub-folders.
      */
     public static void checkName(String name) {
         Objects.requireNonNull(name, "World name cannot be null");
 
         if (!VALID_NAME.matcher(name).matches()) {
-            throw new IllegalArgumentException("Invalid world name '" + name + "': only letters, numbers, dots, dashes and underscores are allowed.");
+            throw new IllegalArgumentException(Messages.get("reason.invalid-name", "name", name));
         }
     }
 
@@ -184,6 +188,15 @@ public final class SlimeWorldImpl implements SlimeWorld {
     }
 
     /**
+     * Returns a new world in the state this one was in when it was loaded. Only for worlds that aren't stored anywhere.
+     */
+    public SlimeWorldImpl recreate() throws IOException {
+        SlimeWorldImpl copy = new SlimeWorldImpl(name, null, getSnapshot(), properties.copy(), true, false, compressionLevel, cache);
+        copy.files = files; // Still shared with the template
+        return copy;
+    }
+
+    /**
      * Returns whether changes to this world end up inside a data source.
      */
     public boolean isPersistent() {
@@ -217,6 +230,23 @@ public final class SlimeWorldImpl implements SlimeWorld {
         }
 
         describe(newSnapshot);
+    }
+
+    /**
+     * Returns which chunks are worth storing, by their key, or null if there's no limit.
+     */
+    LongPredicate getSaveBounds() {
+        if (!properties.getValue(SlimeProperties.SHOULD_LIMIT_SAVE)) {
+            return null;
+        }
+
+        int minX = properties.getValue(SlimeProperties.SAVE_MIN_X), maxX = properties.getValue(SlimeProperties.SAVE_MAX_X);
+        int minZ = properties.getValue(SlimeProperties.SAVE_MIN_Z), maxZ = properties.getValue(SlimeProperties.SAVE_MAX_Z);
+
+        return key -> {
+            int x = WorldSnapshot.keyX(key), z = WorldSnapshot.keyZ(key);
+            return x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+        };
     }
 
     private byte[] digest(WorldSnapshot snapshot) throws IOException {
@@ -276,7 +306,7 @@ public final class SlimeWorldImpl implements SlimeWorld {
     @Override
     public SlimeWorld clone(String worldName, SlimeLoader loader, boolean lock) throws WorldAlreadyExistsException, IOException {
         if (name.equals(worldName)) {
-            throw new IllegalArgumentException("The clone world cannot have the same name as the original world!");
+            throw new IllegalArgumentException(Messages.get("reason.same-name"));
         }
 
         if (loader != null && loader.worldExists(worldName)) {

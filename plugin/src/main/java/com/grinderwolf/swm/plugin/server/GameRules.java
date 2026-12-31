@@ -91,7 +91,7 @@ public final class GameRules {
     }
 
     @SuppressWarnings("deprecation")
-    private static String get(World world, String name) {
+    public static String get(World world, String name) {
         try {
             if (SET_VALUE == null) {
                 return world.getGameRuleValue(name);
@@ -103,6 +103,56 @@ public final class GameRules {
         } catch (ReflectiveOperationException | RuntimeException ex) {
             return null; // Can be part of a disabled experiment
         }
+    }
+
+    /**
+     * Finds a game rule by its name, which can be from another version or have the wrong case.
+     *
+     * @return the name used by this server, or null if there is no such rule.
+     */
+    public static String find(World world, String name) {
+        if (exists(world, name)) {
+            return name;
+        }
+
+        for (String rule : getAll(world).keySet()) {
+            if (rule.equalsIgnoreCase(name)) {
+                return rule;
+            }
+        }
+
+        String renamed = rename(name);
+        return exists(world, renamed) ? renamed : null;
+    }
+
+    /**
+     * Checks a value for a game rule returned by {@link #find(World, String)}.
+     *
+     * @return the value the way the server writes it, or null if it's not a valid one.
+     */
+    public static String parseValue(World world, String rule, String value) {
+        String current = get(world, rule);
+
+        if ("true".equals(current) || "false".equals(current)) {
+            String lower = value.toLowerCase(Locale.ROOT);
+            return lower.equals("true") || lower.equals("false") ? lower : null;
+        }
+
+        try {
+            return String.valueOf(Integer.parseInt(value));
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    private static boolean exists(World world, String name) {
+        // Up to 1.12, rules that don't exist have an empty value
+        return SET_VALUE == null ? world.isGameRule(name) : get(world, name) != null;
+    }
+
+    private static String rename(String name) {
+        String renamed = RENAMED.get(name);
+        return renamed == null ? name.replaceAll("([A-Z])", "_$1").toLowerCase(Locale.ROOT) : renamed;
     }
 
     /**
@@ -122,8 +172,7 @@ public final class GameRules {
                     set(world, "fire_spread_radius_around_player", "0");
                 }
             } else {
-                String renamed = RENAMED.get(name);
-                set(world, renamed == null ? name.replaceAll("([A-Z])", "_$1").toLowerCase(Locale.ROOT) : renamed, value);
+                set(world, rename(name), value);
             }
         }
     }

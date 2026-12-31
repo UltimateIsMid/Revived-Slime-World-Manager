@@ -14,12 +14,16 @@ import java.util.Set;
  */
 public final class WorldsConfig {
 
+    /** Names of worlds can contain dots and slashes, but not this. */
+    private static final char SEPARATOR = '\n';
+    private static final String WORLDS = "worlds" + SEPARATOR;
+
     private final File file;
     private final YamlConfiguration config = new YamlConfiguration();
 
     public WorldsConfig(File file) throws IOException, InvalidConfigurationException {
         this.file = file;
-        config.options().pathSeparator('/'); // World names can contain dots
+        config.options().pathSeparator(SEPARATOR);
         config.load(file);
     }
 
@@ -32,19 +36,35 @@ public final class WorldsConfig {
      * Returns the configuration of a world, or <code>null</code> if there is none.
      */
     public WorldData get(String worldName) {
-        ConfigurationSection section = config.getConfigurationSection("worlds/" + worldName);
+        ConfigurationSection section = config.getConfigurationSection(WORLDS + worldName);
         return section == null ? null : new WorldData(section);
     }
 
     public void set(String worldName, WorldData data) throws IOException {
-        String path = "worlds/" + worldName;
+        String path = WORLDS + worldName;
         ConfigurationSection section = config.getConfigurationSection(path);
         data.write(section == null ? config.createSection(path) : section);
         config.save(file);
     }
 
+    /**
+     * Changes the name of a world, but keeps everything else, even if this plugin doesn't know what it means.
+     */
+    public void rename(String worldName, String newName) throws IOException {
+        ConfigurationSection section = config.getConfigurationSection(WORLDS + worldName);
+        ConfigurationSection renamed = config.createSection(WORLDS + newName);
+
+        for (String key : section.getKeys(true)) {
+            if (!section.isConfigurationSection(key)) {
+                renamed.set(key, section.get(key));
+            }
+        }
+
+        remove(worldName);
+    }
+
     public void remove(String worldName) throws IOException {
-        config.set("worlds/" + worldName, null);
+        config.set(WORLDS + worldName, null);
         config.save(file);
     }
 }

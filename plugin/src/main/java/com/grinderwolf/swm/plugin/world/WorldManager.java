@@ -5,10 +5,14 @@ import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.properties.SlimeProperties;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
 import com.grinderwolf.swm.plugin.SWMPlugin;
+import com.grinderwolf.swm.plugin.config.Messages;
 import com.grinderwolf.swm.plugin.format.RegionIndex;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
 import com.grinderwolf.swm.plugin.server.ChunkFlusher;
+import com.grinderwolf.swm.plugin.server.DragonBattles;
+import com.grinderwolf.swm.plugin.server.GameRules;
 import com.grinderwolf.swm.plugin.server.ServerVersion;
+import com.grinderwolf.swm.plugin.server.SpawnPoints;
 import com.grinderwolf.swm.plugin.server.VoidGenerators;
 import com.grinderwolf.swm.plugin.server.WorldLayout;
 import org.bukkit.Bukkit;
@@ -132,7 +136,7 @@ public final class WorldManager implements Listener {
         String name = world.getName();
 
         if (Bukkit.getWorld(name) != null || !busy.add(key(name))) {
-            throw new IllegalArgumentException("World " + name + " is already loaded, or being loaded or unloaded!");
+            throw new IllegalArgumentException(Messages.get("reason.already-loaded", "world", name));
         }
 
         try {
@@ -140,7 +144,7 @@ public final class WorldManager implements Listener {
             File traditional = new File(Bukkit.getWorldContainer(), name);
 
             if (layout == WorldLayout.SHARED && traditional.exists()) {
-                throw new IOException(WorldFolder.describeConflict(traditional));
+                throw WorldFolder.conflict(traditional);
             }
 
             World.Environment environment = getEnvironment(world.getPropertyMap());
@@ -149,13 +153,14 @@ public final class WorldManager implements Listener {
 
             createFolder(name, environment).create(world.getFiles(supportsExternalChunks()), createMarker(world, false), uuid);
         } catch (IOException | RuntimeException ex) {
+            deleteParents(layout.getRoot(name));
             busy.remove(key(name));
             throw ex;
         }
     }
 
     private WorldFolder createFolder(String worldName, World.Environment environment) {
-        return new WorldFolder(layout.getRoot(worldName), layout.getDimension(worldName, environment));
+        return new WorldFolder(layout.getContainer(), layout.getRoot(worldName), layout.getDimension(worldName, environment));
     }
 
     private static World.Environment getEnvironment(SlimePropertyMap properties) {
@@ -209,11 +214,20 @@ public final class WorldManager implements Listener {
             World bukkitWorld = Bukkit.createWorld(creator);
 
             if (bukkitWorld == null) {
-                throw new IllegalStateException("The server refused to create world " + world.getName());
+                throw new IllegalArgumentException(Messages.get("reason.refused", "world", world.getName()));
             }
 
             ActiveWorld activeWorld = new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder);
             active.put(key(world.getName()), activeWorld);
+
+            if (environment == World.Environment.THE_END && !properties.getValue(SlimeProperties.DRAGON_BATTLE)) {
+                try {
+                    DragonBattles.disable(activeWorld.handle);
+                } catch (ReflectiveOperationException | RuntimeException ex) {
+                    plugin.getLogger().log(Level.WARNING, "Failed to turn off the dragon battle of world " + world.getName(), ex);
+                }
+            }
+
             applyProperties(world, bukkitWorld);
 
             try {
@@ -239,13 +253,13 @@ public final class WorldManager implements Listener {
     private void applyProperties(SlimeWorldImpl world, World bukkitWorld) {
         SlimePropertyMap properties = world.getPropertyMap();
         WorldState.apply(bukkitWorld, world.getExtra().get(SlimeWorldImpl.STATE));
+        GameRules.setAll(bukkitWorld, properties.getValue(SlimeProperties.GAME_RULES));
 
         bukkitWorld.setAutoSave(!world.isReadOnly());
         bukkitWorld.setDifficulty(Difficulty.valueOf(properties.getValue(SlimeProperties.DIFFICULTY).toUpperCase(Locale.ROOT)));
         bukkitWorld.setSpawnFlags(properties.getValue(SlimeProperties.ALLOW_MONSTERS), properties.getValue(SlimeProperties.ALLOW_ANIMALS));
         bukkitWorld.setPVP(properties.getValue(SlimeProperties.PVP));
-        bukkitWorld.setSpawnLocation(properties.getValue(SlimeProperties.SPAWN_X), properties.getValue(SlimeProperties.SPAWN_Y),
-                properties.getValue(SlimeProperties.SPAWN_Z));
+        SpawnPoints.apply(bukkitWorld, properties);
     }
 
     private static Object getHandle(World world) {
@@ -290,7 +304,11 @@ public final class WorldManager implements Listener {
     }
 
     private void store(ActiveWorld world, WorldFolder.Capture capture, Map<String, Object> extra, boolean force) throws IOException {
-        world.world.store(capture.parse(dataVersion, extra, plugin.getSettings().isPruneEmptyChunks()), force);
+        world.world.store(parse(world, capture, extra), force);
+    }
+
+    private WorldSnapshot parse(ActiveWorld world, WorldFolder.Capture capture, Map<String, Object> extra) throws IOException {
+        return capture.parse(dataVersion, extra, plugin.getSettings().isPruneEmptyChunks(), world.world.getSaveBounds());
     }
 
     /**
@@ -301,11 +319,11 @@ public final class WorldManager implements Listener {
         ActiveWorld world = active.get(key(worldName));
 
         if (world == null) {
-            throw new IllegalArgumentException("World " + worldName + " is not a loaded slime world!");
+            throw new IllegalArgumentException(Messages.get("reason.not-slime-world", "world", worldName));
         }
 
         if (!world.world.isPersistent()) {
-            throw new IllegalArgumentException("World " + worldName + " is read-only!");
+            throw new IllegalArgumentException(Messages.get("reason.read-only", "world", worldName));
         }
 
         CompletableFuture<Void> future = new CompletableFuture<>();
@@ -389,7 +407,7 @@ public final class WorldManager implements Listener {
 
                 // The server can write chunks at any time. If it did, the files that were read may not belong together
                 if (index.isSame(capture.index()) && index.isSame(world.folder.index())) {
-                    snapshot = capture.parse(dataVersion, extra, plugin.getSettings().isPruneEmptyChunks());
+                    snapshot = parse(world, capture, extra);
                 }
             } catch (IOException | RuntimeException ignored) { // A chunk was being written. If not, it fails again below
             } catch (OutOfMemoryError ex) {
@@ -445,7 +463,7 @@ public final class WorldManager implements Listener {
         ActiveWorld world = active.get(key(worldName));
 
         if (world == null) {
-            throw new IllegalArgumentException("World " + worldName + " is not a loaded slime world!");
+            throw new IllegalArgumentException(Messages.get("reason.not-slime-world", "world", worldName));
         }
 
         boolean store = save && world.world.isPersistent();
@@ -497,13 +515,14 @@ public final class WorldManager implements Listener {
 
         Map<String, Object> extra = captureExtra(world);
 
-        // Whether the world is going to be saved can't be known here. But by the next tick its folder
-        // contains exactly what is supposed to be stored in either case.
+        // Whether the world is going to be saved can't be known here. But by the next tick its folder contains
+        // exactly what is supposed to be stored in either case, once the server has written everything.
         Bukkit.getScheduler().runTask(plugin, () -> {
             if (Bukkit.getWorld(world.world.getName()) == world.bukkitWorld) {
                 return; // The server changed its mind
             }
 
+            flusher.finishWrites(world.handle);
             finishUnload(world, extra, world.world.isPersistent(), new CompletableFuture<>());
         });
     }
@@ -620,11 +639,28 @@ public final class WorldManager implements Listener {
             return;
         }
 
+        move(worldName, from, worldName, to);
+    }
+
+    /**
+     * Changes the name of a stored world, which must not be loaded.
+     */
+    public void rename(String worldName, String newName, SlimeLoader loader) throws IOException, SlimeException {
+        SlimeWorldImpl world = getActiveWorld(worldName);
+
+        if (world != null && world.getLoader() == loader) { // Read-only worlds aren't locked
+            throw new IllegalArgumentException(Messages.get("reason.already-loaded", "world", worldName));
+        }
+
+        move(worldName, loader, newName, loader);
+    }
+
+    private static void move(String worldName, SlimeLoader from, String newName, SlimeLoader to) throws IOException, SlimeException {
         byte[] data = from.loadWorld(worldName, false); // Makes sure it's not in use
         boolean stored = false;
 
         try {
-            to.saveWorld(worldName, data, false);
+            to.saveWorld(newName, data, false);
             stored = true;
         } finally {
             from.unlockWorld(worldName);
@@ -650,7 +686,7 @@ public final class WorldManager implements Listener {
 
         for (Map.Entry<String, Object> property : world.getPropertyMap().toMap().entrySet()) {
             Object value = property.getValue();
-            String type = value instanceof String ? "s" : value instanceof Byte ? "b" : "i";
+            String type = value instanceof String ? "s" : value instanceof Byte ? "b" : value instanceof Float ? "f" : "i";
             marker.setProperty(MARKER_PROPERTY + property.getKey(), type + value);
         }
 
@@ -665,7 +701,8 @@ public final class WorldManager implements Listener {
                 String value = marker.getProperty(key);
                 String content = value.substring(1);
                 values.put(key.substring(MARKER_PROPERTY.length()), value.charAt(0) == 's' ? content
-                        : value.charAt(0) == 'b' ? (Object) Byte.valueOf(content) : (Object) Integer.valueOf(content));
+                        : value.charAt(0) == 'b' ? (Object) Byte.valueOf(content)
+                        : value.charAt(0) == 'f' ? (Object) Float.valueOf(content) : (Object) Integer.valueOf(content));
             }
         }
 
@@ -700,17 +737,31 @@ public final class WorldManager implements Listener {
 
     private List<File> findManagedFolders() {
         List<File> roots = new ArrayList<>();
-        File[] folders = layout.getRoot("any").getParentFile().listFiles(File::isDirectory);
+        findManagedFolders(layout.getContainer(), roots);
+        return roots;
+    }
+
+    private void findManagedFolders(File parent, List<File> roots) {
+        File[] folders = parent.listFiles(File::isDirectory);
 
         if (folders != null) {
             for (File folder : folders) {
                 if (WorldFolder.isManaged(folder)) {
                     roots.add(folder);
+                } else if (WorldFolder.isParent(folder)) {
+                    findManagedFolders(folder, roots);
+                    deleteParents(new File(folder, "any")); // In case the server crashed after deleting the last world
                 }
             }
         }
+    }
 
-        return roots;
+    private void deleteParents(File root) {
+        try {
+            WorldFolder.deleteParents(layout.getContainer(), root);
+        } catch (IOException ex) { // They're empty, and used again by the next world
+            plugin.getLogger().log(Level.WARNING, "Failed to delete the folder of " + root, ex);
+        }
     }
 
     private void adopt(String name, World bukkitWorld, boolean readOnly, Properties marker) throws IOException {
@@ -740,11 +791,12 @@ public final class WorldManager implements Listener {
     }
 
     private void moveToRecovery(File root, String worldName) {
-        File target = new File(plugin.getDataFolder(), "recovery/" + worldName + "-" + System.currentTimeMillis());
+        File target = new File(plugin.getDataFolder(), "recovery/" + worldName.replace('/', '_') + "-" + System.currentTimeMillis());
 
         try {
             Files.createDirectories(target.getParentFile().toPath());
             Files.move(root.toPath(), target.toPath());
+            deleteParents(root);
             plugin.getLogger().warning("Its most recent files were moved to " + target.getPath()
                     + ". If the stored version of the world is missing changes, import that folder.");
         } catch (IOException ex) {
@@ -761,6 +813,7 @@ public final class WorldManager implements Listener {
         for (int attempt = 1; ; attempt++) {
             try {
                 WorldFolder.delete(root);
+                deleteParents(root);
                 return;
             } catch (IOException ex) {
                 // Windows can keep files locked for a bit after they have been closed

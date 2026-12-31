@@ -1,0 +1,247 @@
+# Everything the plugin says. Use /swm reload after changing something.
+#
+# - Colors are written like &a or &l.
+# - {words} inside braces are replaced. You can move them around or leave them out.
+# - Set a message to '' to not send it at all.
+# - For several lines, use a list, or \n inside "double quotes".
+# - Messages that are missing in here are taken from the plugin. To get all of the current ones, delete this file and restart.
+
+# In front of all messages, except for the lines of lists
+prefix: '&9&lSWM &7>> '
+
+create:
+  start: '&7Creating world {world}...'
+  done: '&aWorld {world} created. Use /swm goto {world} to get there.'
+import:
+  start: '&7Importing world {folder}...'
+  done: '&aWorld {world} imported in {time}ms.'
+  too-big: "&cThis world has {size} MB of chunks. Slime worlds are meant to be small: they're always loaded and stored as a whole, so big ones need a lot of memory and can make the server lag. Remove the chunks you don't need first, for example with MCA Selector, or use the same command again to import it anyway."
+  other-source: '&7worlds.yml already has a world with that name, but inside {source}, so it was not changed.'
+  same-folder: '&7The original folder has the same name, so rename it or move it somewhere else first.'
+add:
+  found: '&aWorld {world} found inside {source}.'
+  done: '&7It has been added to worlds.yml. Use /swm load {world} to load it.'
+load:
+  start: '&7Loading world {world}...'
+  done: '&aWorld {world} loaded in {time}ms.'
+load-template:
+  start: '&7Loading a copy of world {template}...'
+  done: '&aWorld {world} loaded in {time}ms. Changes to it will not be stored.'
+clone:
+  start: '&7Cloning world {template}...'
+  done: '&aWorld {template} cloned to {world}.'
+rename:
+  start: '&7Renaming world {world} to {name}...'
+  done: '&aWorld {world} renamed to {name}.'
+unload:
+  done: '&aWorld {world} unloaded.'
+  refused: '&cThe server refused to unload world {world}.'
+reset:
+  done: '&aWorld {world} reset in {time}ms.'
+  not-possible: "&cChanges to world {world} are stored, so there's nothing to go back to. Only worlds that are read-only or loaded with /swm load-template can be reset. Use /swm set {world} readOnly true, and load it again."
+save:
+  done: '&aWorld {world} saved.'
+migrate:
+  start: '&7Moving world {world} to {source}...'
+  done: '&aWorld {world} moved to {source}.'
+  same-source: '&cWorld {world} already is inside {source}.'
+delete:
+  confirm: "&cThis deletes world {world} from {source}, and it can't be undone. Use the same command again to confirm it."
+  done: '&aWorld {world} deleted.'
+  which-source: '&cWorld {world} is not inside worlds.yml, so you have to specify its data source.'
+goto:
+  done: '&aTeleported {player} to {world}.'
+  failed: '&cCould not teleport {player}.'
+  not-online: '&c{player} is not online.'
+  which-player: '&cWhich player should be teleported? /swm goto <world> <player>'
+setspawn:
+  done: '&aChanged the spawn point of world {world}.'
+  invalid: '&cThese are not valid coordinates.'
+  where: '&cStand inside the world, or use /swm setspawn <world> <x> <y> <z> [yaw].'
+settings:
+  title: '&7Settings of world {world}:'
+  setting: '&7 - &b{setting}&7: {value}'
+  game-rule: '&7 - game rule &b{rule}&7: {value}'
+set:
+  done: '&aChanged {setting} of world {world} to {value}.'
+  done-later: "&aChanged {setting} of world {world} to {value}. This takes effect the next time it's loaded."
+  unknown: '&cUnknown setting {setting}. Available ones: {settings}.'
+  invalid: '&cCould not change {setting}: {reason}.'
+  not-possible: "&cWorld {world} is not inside worlds.yml, so {setting} can only be changed before it's loaded."
+gamerule:
+  title: '&7Game rules set every time world {world} is loaded:'
+  none: '&7World {world} has no game rules inside worlds.yml.'
+  line: '&7 - &b{rule}&7: {value}'
+  value: '&7Game rule {rule} of world {world}: {value}'
+  no-value: 'not set inside worlds.yml, and the world is not loaded'
+  done: '&aChanged game rule {rule} of world {world} to {value}.'
+  unset: '&aGame rule {rule} is no longer set when world {world} is loaded.'
+  unknown: '&cThis server has no game rule called {rule}.'
+  invalid: "&c'{value}' is not a valid value for game rule {rule}."
+  refused: '&cThe server did not accept {value} for game rule {rule}.'
+list:
+  title: 'Loaded worlds'
+  title-slime: 'Loaded slime worlds'
+  title-source: 'Worlds inside {source}'
+  header: '&7{title} ({count}) &e[{page}/{pages}]'
+  no-page: '&cThere is no such page. The last one is {pages}.'
+  world: '&7 - &e{world}'
+  slime-world: '&7 - &a{world}&7 (slime, {source})'
+  slime-world-read-only: '&7 - &a{world}&7 (slime, {source}, read-only)'
+  slime-world-temporary: '&7 - &a{world}&7 (slime, temporary)'
+  stored-world: '&7 - &e{world}'
+  stored-world-loaded: '&7 - &a{world}'
+version: '&7Revived Slime World Manager v{version}, running on {server}.'
+reload:
+  done: "&aReloaded config.yml, worlds.yml and messages.yml. Changes to loaded worlds are applied the next time they're loaded."
+  failed: '&cFailed to reload, so the previous configuration is still used: {reason}'
+
+# Problems that can happen with many commands
+error:
+  unknown-command: '&cUnknown command. Use /swm help to see all of them.'
+  no-permission: '&cYou do not have permission to do this.'
+  usage: '&cUsage: {usage}'
+  unknown-source: '&cUnknown data source {source}. Available ones: {sources}'
+  unknown-biome: '&cUnknown biome {biome}.'
+  not-configured: '&cWorld {world} is not inside worlds.yml.'
+  already-configured: '&cThere already is a world called {world} inside worlds.yml.'
+  not-loaded: '&cWorld {world} is not loaded.'
+  not-slime-world: '&cWorld {world} is not a loaded slime world.'
+  already-loaded: '&cThere already is a loaded world called {world}.'
+  unload-first: '&cWorld {world} is loaded. Use /swm unload {world} first.'
+  busy: '&cSomething else is being done to world {world} right now, please wait.'
+  main-world: "&cThe main world can't be unloaded."
+  players-inside: "&cThere are players inside world {world} that couldn't be teleported out of it."
+  # {problem} is one of the messages below, and {reason} one from the next section
+  failed: '&c{problem}: {reason}'
+
+problem:
+  unexpected: 'Something went wrong'
+  create: 'Failed to create world {world}'
+  create-config: 'The world has been created, but could not be added to worlds.yml'
+  import: 'Failed to import world {folder}'
+  add: 'Failed to add world {world}'
+  add-config: 'The world could not be added to worlds.yml'
+  load: 'Failed to load world {world}'
+  load-template: 'Failed to load a copy of world {template}'
+  clone: 'Failed to clone world {template}'
+  clone-config: 'The world has been cloned, but could not be added to worlds.yml'
+  rename: 'Failed to rename world {world}'
+  rename-config: 'The world has been renamed, but worlds.yml could not be updated'
+  unload: 'Failed to store world {world}'
+  reset: 'Failed to reset world {world}'
+  save: 'Failed to save world {world}'
+  migrate: 'Failed to move world {world}'
+  migrate-config: 'The world has been moved, but worlds.yml could not be updated'
+  delete: 'Failed to delete world {world}'
+  delete-config: 'The world has been deleted, but could not be removed from worlds.yml'
+  list: 'Failed to list the worlds inside {source}'
+
+reason:
+  unknown-world: 'it does not exist inside the data source.'
+  already-exists: 'there already is a world with that name inside the data source.'
+  in-use: "it's being used by another server. If that server crashed, try again in 5 minutes."
+  newer-version: 'it was stored by a newer version ({version}).'
+  newer-minecraft: 'Minecraft data version {version}, while this server uses {server}'
+  corrupted: 'it seems to be corrupted.'
+  source-loaded: "it's loaded. Unload it before importing it."
+  not-enough-memory: 'the server has not enough memory for it.'
+  invalid-world: '{folder} is not a valid world: {reason}'
+  no-chunks: 'it only contains empty chunks.'
+  no-regions: 'it does not contain any region files.'
+  invalid-name: "Invalid world name '{name}': only letters, numbers, dots, dashes and underscores are allowed, and slashes for sub-folders."
+  same-name: 'the copy needs another name.'
+  already-loaded: 'World {world} is already loaded, or being loaded or unloaded.'
+  not-slime-world: 'World {world} is not a loaded slime world.'
+  read-only: 'World {world} is read-only.'
+  not-resettable: "World {world} can't be reset, because its changes are stored."
+  unloaded: 'it was unloaded in the meantime.'
+  not-unloaded: 'there are players inside, or the server refused to unload it.'
+  used-by-server: "it's being used by another server."
+  cancelled: 'another plugin prevented it.'
+  refused: 'the server refused to create world {world}.'
+  folder-exists: 'There already is a folder called {folder} that belongs to a traditional world. Rename it, move it somewhere else, or use another name.'
+  folder-not-stored: 'The folder {folder} contains changes which have not been stored. Move it somewhere else and try again.'
+  inside-world: "World {folder} is loaded, so there can't be worlds inside a folder with the same name."
+  worlds-inside: "There are loaded worlds inside a folder called {folder}, so there can't be a world with the same name."
+  # Used by /swm set and when a world is loaded
+  invalid-spawn: "invalid spawn location '{value}'"
+  invalid-difficulty: "unknown difficulty '{value}'"
+  invalid-environment: "unknown environment '{value}'"
+  invalid-world-type: "unknown world type '{value}'"
+  invalid-game-rules: "invalid game rules '{value}'"
+  invalid-bounds: "invalid save bounds '{value}', they have to look like 'minX, minZ, maxX, maxZ'"
+  invalid-boolean: "'{value}' is neither true nor false"
+
+help:
+  title: '&7Commands:'
+  line: '&7 - &b/swm {usage}&7 - {description}'
+
+# How the help page describes the commands. This doesn't change how they work
+commands:
+  help:
+    arguments: ''
+    description: 'Shows this page.'
+  version:
+    arguments: ''
+    description: 'Shows the plugin version.'
+  reload:
+    arguments: ''
+    description: 'Reloads config.yml, worlds.yml and messages.yml.'
+  goto:
+    arguments: '<world> [player]'
+    description: 'Teleports you or someone else to a world.'
+  list:
+    arguments: '[slime] [page]'
+    description: 'Lists all loaded worlds.'
+  dslist:
+    arguments: '<data-source> [page]'
+    description: 'Lists all worlds inside a data source.'
+  create:
+    arguments: '<world> <data-source> [environment] [biome]'
+    description: 'Creates an empty world.'
+  add:
+    arguments: '<world> <data-source>'
+    description: 'Adds a world that is already stored to worlds.yml.'
+  import:
+    arguments: '<path-to-world> <data-source> [new-world-name]'
+    description: 'Converts a traditional world.'
+  load:
+    arguments: '<world>'
+    description: 'Loads a world.'
+  load-template:
+    arguments: '<template-world> <world>'
+    description: 'Loads a temporary copy of a world.'
+  clone:
+    arguments: '<template-world> <world> [new-data-source]'
+    description: 'Clones a world and stores the clone.'
+  unload:
+    arguments: '<world>'
+    description: 'Stores and unloads a world.'
+  save:
+    arguments: '<world>'
+    description: 'Stores a loaded world.'
+  reset:
+    arguments: '<world>'
+    description: 'Undoes all changes to a read-only or temporary world.'
+  rename:
+    arguments: '<world> <new-name>'
+    description: 'Renames a world that is not loaded.'
+  migrate:
+    arguments: '<world> <new-data-source>'
+    description: 'Moves a world to another data source.'
+  setspawn:
+    arguments: '<world> [x] [y] [z] [yaw]'
+    description: 'Changes the spawn point of a world.'
+  settings:
+    arguments: '<world>'
+    description: 'Shows the settings of a world.'
+  set:
+    arguments: '<world> <setting> <value>'
+    description: 'Changes a setting of a world.'
+  gamerule:
+    arguments: '<world> [rule] [value]'
+    description: 'Shows or changes the game rules of a world.'
+  delete:
+    arguments: '<world> [data-source]'
+    description: 'Deletes a world forever.'

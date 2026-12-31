@@ -27,6 +27,30 @@ project moved on to AdvancedSlimePaper, a server fork. This one is for people wh
 2. Start the server.
 3. Create a world with `/swm create lobby file`, and visit it with `/swm goto lobby`.
 
+## Wiki Overview
+
+- **Usage**
+  - [Installing the plugin](docs/usage/install.md)
+  - [Using the plugin](docs/usage/using.md)
+  - [Commands and permissions](docs/usage/commands-and-permissions.md)
+- **Configuration**
+  - [Setting up data sources](docs/config/setup-data-sources.md)
+  - [Converting a world](docs/config/convert-world.md)
+  - [Configuring worlds](docs/config/configure-world.md)
+  - [Changing messages](docs/config/messages.md)
+  - [How worlds are loaded and stored](docs/config/how-it-works.md)
+- **API**
+  - [Using the API](docs/api/setup-dev.md)
+  - [World properties](docs/api/properties.md)
+  - [Loading and creating worlds](docs/api/load-world.md)
+  - [Saving, unloading and resetting worlds](docs/api/unload-world.md)
+  - [Importing worlds](docs/api/import-world.md)
+  - [Moving and renaming worlds](docs/api/migrate-world.md)
+  - [Managing worlds.yml](docs/api/world-configs.md)
+  - [Events](docs/api/events.md)
+  - [Adding a data source](docs/api/use-data-source.md)
+- [FAQ](docs/faq.md)
+
 ## How it works, and what that means for you
 
 Older versions replaced the server's internal chunk code, and needed to be rewritten for every Minecraft version.
@@ -49,8 +73,9 @@ and once it is unloaded the folder is deleted.
 
 ## Tested versions
 
-Creating, saving, unloading, reloading, cloning, templates, the Nether and End environments, deleting and restarting
-were checked on real servers of these versions:
+Creating, saving, unloading, reloading, cloning, templates, the Nether and End environments, deleting, restarting,
+sub-folders, resetting, settings, game rules, save limits, the ender dragon, importing, renaming,
+custom messages and recovering from a crash were checked on real servers of these versions:
 
 | Server | Versions |
 | --- | --- |
@@ -68,26 +93,29 @@ supported.
 | --- | --- | --- |
 | `/swm help` | none | Lists the commands. |
 | `/swm version` | none | Shows the plugin version. |
-| `/swm create <world> <source> [environment]` | `swm.createworld` | Creates an empty world. |
-| `/swm import <path> <source> [name]` | `swm.importworld` | Converts a traditional world. |
+| `/swm create <world> <source> [environment] [biome]` | `swm.createworld` | Creates an empty world. |
+| `/swm import <path> <source> [name]` | `swm.importworld` | Converts a traditional world and adds it to `worlds.yml`. |
+| `/swm add <world> <source>` | `swm.addworld` | Adds a world that is already stored to `worlds.yml`. |
 | `/swm load <world>` | `swm.loadworld` | Loads a world from `worlds.yml`. |
 | `/swm load-template <template> <world>` | `swm.loadworld.template` | Loads a temporary copy that is never stored. |
 | `/swm clone <template> <world> [source]` | `swm.cloneworld` | Clones a world and stores the clone. |
 | `/swm save <world>` | `swm.saveworld` | Stores a loaded world. |
 | `/swm unload <world>` | `swm.unloadworld` | Stores and unloads a world. |
-| `/swm migrate <world> <source>` | `swm.migrate` | Moves a world to another data source. |
-| `/swm setspawn <world> [x] [y] [z]` | `swm.setspawn` | Changes the spawn point. |
+| `/swm reset <world>` | `swm.reset` | Undoes all changes to a read-only or temporary world. |
+| `/swm settings <world>` | `swm.settings` | Shows the settings of a world. |
+| `/swm set <world> <setting> <value>` | `swm.set` | Changes a setting. |
+| `/swm gamerule <world> [rule] [value]` | `swm.gamerule` | Shows or changes game rules. The value `unset` removes one from `worlds.yml`. |
+| `/swm setspawn <world> [x] [y] [z] [yaw]` | `swm.setspawn` | Changes the spawn point and the direction players look in. |
 | `/swm goto <world> [player]` | `swm.goto` | Teleports you or someone else. |
+| `/swm rename <world> <new name>` | `swm.rename` | Renames a world that is not loaded. |
+| `/swm migrate <world> <source>` | `swm.migrate` | Moves a world to another data source. |
 | `/swm list [slime] [page]` | `swm.worldlist` | Lists the loaded worlds. |
 | `/swm dslist <source> [page]` | `swm.dslist` | Lists the worlds inside a data source. |
 | `/swm delete <world> [source]` | `swm.deleteworld` | Deletes a world forever. Has to be entered twice. |
-| `/swm reload` | `swm.reload` | Reloads `config.yml` and `worlds.yml`. |
+| `/swm reload` | `swm.reload` | Reloads `config.yml`, `worlds.yml` and `messages.yml`. |
 
-### Importing a world
-
-Unload the world or stop the server that uses it, then run `/swm import <path to its folder> file <name>`. The original
-folder is left alone. If the new name is the same as the name of a folder inside your server, move that folder away before
-loading the slime world. The plugin never replaces folders it didn't create.
+Names can contain slashes, such as `bedwars/solo/map1`, to sort worlds into sub-folders. See
+[using the plugin](docs/usage/using.md) for examples and [converting a world](docs/config/convert-world.md) for imports.
 
 ## Configuration
 
@@ -99,13 +127,15 @@ is locked while a server uses it, so others can only load it if it is read-only.
 
 **`config.yml`** contains the autosave interval, whether empty chunks are left out, and the compression level.
 
+**`messages.yml`** contains everything the plugin says, so you can [change or translate it](docs/config/messages.md).
+
 **`worlds.yml`** lists the worlds. The commands add them for you. Everything but `source` is optional:
 
 ```yaml
 worlds:
   lobby:
     source: file
-    spawn: 0.5, 64, 0.5
+    spawn: 0.5, 64, 0.5, 90
     difficulty: peaceful
     allowMonsters: false
     allowAnimals: false
@@ -115,9 +145,12 @@ worlds:
     defaultBiome: minecraft:plains
     loadOnStartup: true
     readOnly: true
+    gameRules:
+      doDaylightCycle: false
 ```
 
-Changes to a `readOnly` world are lost once it is unloaded.
+Changes to a `readOnly` world are lost once it is unloaded, or with `/swm reset`. There are also settings for the ender
+dragon and for the area that is stored. [All settings are explained here](docs/config/configure-world.md).
 
 ### After a crash
 
@@ -139,6 +172,7 @@ The plugin name, folder, permissions and `worlds.yml` stay the same, so replace 
 - `.slime` files made by SWM and ASWM (format version 1 to 9) can be loaded. Files made by AdvancedSlimePaper (version 10
   and up) can't.
 - `/swm debug` is gone.
+- `dragonBattle` is `false` by default, like before, so end worlds have no ender dragon unless you turn it on.
 - Plugins that only use `SlimePlugin`, `SlimeLoader`, the events and the properties should work after being checked
   against the new API. The classes that exposed chunks as NBT (`SlimeChunk`, `SlimeChunkSection` and flow-nbt) and the
   deprecated `SlimeWorld.SlimeProperties` have been removed; use `SlimeProperties` and `SlimePropertyMap` instead.
@@ -146,7 +180,7 @@ The plugin name, folder, permissions and `worlds.yml` stay the same, so replace 
 ## API
 
 The API isn't on a public Maven repository. Run `./gradlew :api:publishToMavenLocal`, add `mavenLocal()` and depend on
-`com.grinderwolf:slimeworldmanager-api:3.0.2` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
+`com.grinderwolf:slimeworldmanager-api:3.1.0` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
 to your `plugin.yml`.
 
 ```java
@@ -168,6 +202,12 @@ swm.unloadWorld("arena-1", false);
 ```
 
 `Bukkit.unloadWorld` works as well. Register your own `SlimeLoader` with `registerLoader` to store worlds elsewhere.
+The [wiki](#wiki-overview) explains the rest, such as resetting worlds and managing `worlds.yml`.
+
+## Planned
+
+- Reading and editing the chunks of a world through the API, without loading it.
+- Using a slime world as the main world.
 
 ## Building
 

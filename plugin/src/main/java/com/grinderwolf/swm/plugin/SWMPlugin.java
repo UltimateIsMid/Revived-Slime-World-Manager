@@ -5,8 +5,11 @@ import com.grinderwolf.swm.api.events.*;
 import com.grinderwolf.swm.api.exceptions.*;
 import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.SlimeWorld;
+import com.grinderwolf.swm.api.world.WorldConfigs;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
 import com.grinderwolf.swm.plugin.commands.SwmCommand;
+import com.grinderwolf.swm.plugin.config.ApiWorldConfigs;
+import com.grinderwolf.swm.plugin.config.Messages;
 import com.grinderwolf.swm.plugin.config.Settings;
 import com.grinderwolf.swm.plugin.config.WorldData;
 import com.grinderwolf.swm.plugin.config.WorldsConfig;
@@ -16,6 +19,7 @@ import com.grinderwolf.swm.plugin.format.WorldSnapshot;
 import com.grinderwolf.swm.plugin.loaders.Loaders;
 import com.grinderwolf.swm.plugin.server.ServerVersion;
 import com.grinderwolf.swm.plugin.world.SlimeWorldImpl;
+import com.grinderwolf.swm.plugin.world.WorldFolder;
 import com.grinderwolf.swm.plugin.world.WorldImporter;
 import com.grinderwolf.swm.plugin.world.WorldManager;
 import org.bstats.bukkit.Metrics;
@@ -47,6 +51,7 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
 
     private final Map<String, SlimeWorldImpl> loadedWorlds = new ConcurrentHashMap<>();
     private final SnapshotCache snapshotCache = new SnapshotCache();
+    private final WorldConfigs worldConfigs = new ApiWorldConfigs(this::getWorldsConfig);
     private volatile Settings settings;
     private WorldsConfig worldsConfig;
     private Loaders loaders;
@@ -61,10 +66,16 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
 
     @Override
     public void onEnable() {
-        for (String file : new String[]{"config.yml", "sources.yml", "worlds.yml"}) {
+        for (String file : new String[]{"config.yml", "sources.yml", "worlds.yml", "messages.yml"}) {
             if (!new File(getDataFolder(), file).exists()) {
                 saveResource(file, false);
             }
+        }
+
+        try {
+            reloadMessages();
+        } catch (IOException | InvalidConfigurationException ex) {
+            getLogger().severe("Failed to read messages.yml, so the default messages are used: " + ex.getMessage());
         }
 
         try {
@@ -113,6 +124,13 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         unused.forEach(worldManager::release);
         loadedWorlds.clear();
         loaders.close();
+    }
+
+    /**
+     * Loads messages.yml. If that fails, the previous messages are still used.
+     */
+    public void reloadMessages() throws IOException, InvalidConfigurationException {
+        Messages.load(new File(getDataFolder(), "messages.yml"));
     }
 
     /**
@@ -181,15 +199,21 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         }
 
         if (ex instanceof UnknownWorldException) {
-            return "it does not exist inside the data source.";
+            return Messages.get("reason.unknown-world");
         } else if (ex instanceof WorldAlreadyExistsException) {
-            return "there already is a world with that name inside the data source.";
+            return Messages.get("reason.already-exists");
         } else if (ex instanceof WorldInUseException) {
-            return "it's being used by another server. If that server crashed, try again in 5 minutes.";
+            return Messages.get("reason.in-use");
         } else if (ex instanceof NewerFormatException) {
-            return "it was stored by a newer version (" + ex.getMessage() + ").";
+            return Messages.get("reason.newer-version", "version", ex.getMessage());
         } else if (ex instanceof CorruptedWorldException) {
-            return "it seems to be corrupted.";
+            return Messages.get("reason.corrupted");
+        } else if (ex instanceof WorldLoadedException) {
+            return Messages.get("reason.source-loaded");
+        } else if (ex instanceof WorldTooBigException) {
+            return Messages.get("reason.not-enough-memory");
+        } else if (ex instanceof WorldFolder.ConflictException) {
+            return ex.getMessage();
         } else if (ex instanceof SlimeException || ex instanceof IllegalArgumentException) {
             return ex.getMessage();
         }
@@ -250,7 +274,7 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
     public SlimeWorldImpl loadWorld(SlimeLoader loader, String worldName, boolean readOnly, SlimePropertyMap propertyMap)
             throws UnknownWorldException, IOException, CorruptedWorldException, NewerFormatException, WorldInUseException {
         if (worldManager.getActiveWorld(worldName) != null) {
-            throw new IllegalArgumentException("World " + worldName + " is already loaded!");
+            throw new IllegalArgumentException(Messages.get("reason.already-loaded", "world", worldName));
         }
 
         long start = System.currentTimeMillis();
@@ -276,7 +300,7 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
             WorldSnapshot snapshot = readOnly ? snapshotCache.decode(loader, worldName, data) : SnapshotCodec.decode(worldName, data);
 
             if (snapshot.getDataVersion() > dataVersion) {
-                throw new NewerFormatException("Minecraft data version " + snapshot.getDataVersion() + ", while this server uses " + dataVersion);
+                throw new NewerFormatException(Messages.get("reason.newer-minecraft", "version", snapshot.getDataVersion(), "server", dataVersion));
             }
 
             SlimeWorldImpl world = new SlimeWorldImpl(worldName, loader, snapshot, SlimeWorldImpl.mergeProperties(snapshot, propertyMap),
@@ -362,23 +386,12 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
             worldManager.prepare(world);
             return world;
         }).thenCompose(prepared -> {
-            CompletableFuture<Optional<World>> future = new CompletableFuture<>();
-            Runnable generate = () -> {
-                try {
-                    future.complete(Optional.ofNullable(generatePrepared(prepared)));
-                } catch (Throwable ex) {
-                    future.completeExceptionally(ex);
-                }
-            };
-
             try {
-                getServer().getScheduler().runTask(this, generate);
+                return sync(() -> Optional.ofNullable(generatePrepared(prepared)));
             } catch (RuntimeException ex) { // The plugin has been disabled in the meantime
                 worldManager.discard(prepared);
-                future.completeExceptionally(ex);
+                throw ex;
             }
-
-            return future;
         });
     }
 
@@ -390,6 +403,48 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
     @Override
     public CompletableFuture<Boolean> unloadWorld(String worldName, boolean save) {
         return worldManager.unload(worldName, save);
+    }
+
+    @Override
+    public CompletableFuture<World> resetWorld(String worldName) {
+        return resetWorld(worldName, null);
+    }
+
+    /**
+     * @param properties the new properties of the world, or null to keep the current ones.
+     */
+    public CompletableFuture<World> resetWorld(String worldName, SlimePropertyMap properties) {
+        SlimeWorldImpl world = worldManager.getActiveWorld(worldName);
+
+        if (world == null) {
+            throw new IllegalArgumentException(Messages.get("reason.not-slime-world", "world", worldName));
+        }
+
+        if (world.isPersistent()) {
+            throw new IllegalArgumentException(Messages.get("reason.not-resettable", "world", worldName));
+        }
+
+        // Read the world first, so that it's still there if that doesn't work
+        return async(() -> world.getLoader() == null ? world.recreate()
+                : readWorld(world.getLoader(), world.getName(), true, properties == null ? world.getPropertyMap() : properties)).thenCompose(copy ->
+                sync(() -> {
+                    if (worldManager.getActiveWorld(worldName) != world) {
+                        throw new IllegalArgumentException(Messages.get("reason.unloaded"));
+                    }
+
+                    return worldManager.unload(worldName, false);
+                }).thenCompose(unloaded -> unloaded).thenCompose(unloaded -> {
+                    if (!unloaded) {
+                        throw new IllegalArgumentException(Messages.get("reason.not-unloaded"));
+                    }
+
+                    return asyncGenerateWorld(copy);
+                }).thenApply(result -> result.orElseThrow(() -> new IllegalArgumentException(Messages.get("reason.cancelled")))));
+    }
+
+    @Override
+    public WorldConfigs getWorldConfigs() {
+        return worldConfigs;
     }
 
     @Override
@@ -410,6 +465,22 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         } catch (SlimeException ex) {
             throw new IOException(ex);
         }
+    }
+
+    @Override
+    public CompletableFuture<Void> asyncRenameWorld(String worldName, String newName, SlimeLoader loader) {
+        Objects.requireNonNull(worldName, "World name cannot be null");
+        Objects.requireNonNull(loader, "Loader cannot be null");
+        SlimeWorldImpl.checkName(newName);
+
+        return async(() -> {
+            if (loader.worldExists(newName)) {
+                throw new WorldAlreadyExistsException(newName);
+            }
+
+            worldManager.rename(worldName, newName, loader);
+            return null;
+        });
     }
 
     @Override
@@ -450,6 +521,20 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
         } catch (OutOfMemoryError ex) {
             throw new WorldTooBigException(worldDir.getName());
         }
+    }
+
+    private <T> CompletableFuture<T> sync(Callable<T> callable) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+
+        getServer().getScheduler().runTask(this, () -> {
+            try {
+                future.complete(callable.call());
+            } catch (Throwable ex) {
+                future.completeExceptionally(ex);
+            }
+        });
+
+        return future;
     }
 
     private <T> CompletableFuture<T> async(Callable<T> callable) {

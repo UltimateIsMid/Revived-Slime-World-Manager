@@ -4,12 +4,19 @@ import com.grinderwolf.swm.api.exceptions.SlimeException;
 import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.SlimeWorld;
 import com.grinderwolf.swm.api.world.properties.SlimeProperties;
+import com.grinderwolf.swm.api.world.properties.SlimeProperty;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
 import com.grinderwolf.swm.plugin.SWMPlugin;
+import com.grinderwolf.swm.plugin.config.Messages;
 import com.grinderwolf.swm.plugin.config.WorldData;
+import com.grinderwolf.swm.plugin.server.GameRules;
+import com.grinderwolf.swm.plugin.server.SpawnPoints;
+import com.grinderwolf.swm.plugin.server.VoidGenerators;
 import com.grinderwolf.swm.plugin.world.SlimeWorldImpl;
+import com.grinderwolf.swm.plugin.world.WorldImporter;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
+import org.bukkit.Difficulty;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -34,6 +41,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -42,15 +50,20 @@ import java.util.logging.Level;
  */
 public final class SwmCommand implements TabExecutor {
 
-    private static final String PREFIX = ChatColor.BLUE.toString() + ChatColor.BOLD + "SWM " + ChatColor.GRAY + ">> ";
     private static final int PAGE_SIZE = 8;
     private static final long CONFIRMATION_TIME = 15_000L;
+    /** Worlds with more than this many bytes of region files need to be confirmed before they're imported. */
+    private static final long BIG_WORLD = 50L * 1024 * 1024;
+    private static final String UNSET = "unset";
 
     /** Tells the user what they did wrong. */
     private static final class CommandException extends RuntimeException {
 
-        private CommandException(String message) {
-            super(message, null, false, false);
+        /**
+         * @param key which message to send.
+         */
+        private CommandException(String key, Object... placeholders) {
+            super(Messages.get(key, placeholders), null, false, false);
         }
     }
 
@@ -61,22 +74,24 @@ public final class SwmCommand implements TabExecutor {
 
     private static final class Subcommand {
 
-        private final String usage;
-        private final String description;
+        private final String name;
         private final String permission;
         private final int minArgs;
         private final Action action;
-        /** What to suggest for each argument. */
-        private final List<Supplier<Collection<String>>> completions;
+        /** What to suggest for each argument, depending on all arguments typed so far. */
+        private final List<Function<String[], Collection<String>>> completions;
 
-        private Subcommand(String usage, String description, String permission, int minArgs, Action action,
-                           List<Supplier<Collection<String>>> completions) {
-            this.usage = usage;
-            this.description = description;
+        private Subcommand(String name, String permission, int minArgs, Action action,
+                           List<Function<String[], Collection<String>>> completions) {
+            this.name = name;
             this.permission = permission;
             this.minArgs = minArgs;
             this.action = action;
             this.completions = completions;
+        }
+
+        private String getUsage() {
+            return (name + " " + Messages.get("commands." + name + ".arguments")).trim();
         }
 
         private boolean isAllowed(CommandSender sender) {
@@ -88,40 +103,48 @@ public final class SwmCommand implements TabExecutor {
     private final Map<String, Subcommand> subcommands = new LinkedHashMap<>();
     /** Worlds that currently have something done to them. */
     private final Set<String> busyWorlds = ConcurrentHashMap.newKeySet();
-    /** The last world each sender wanted to delete, and when. */
+    /** The last command of each sender that has to be used twice, and when. */
     private final Map<String, Object[]> confirmations = new LinkedHashMap<>();
 
     public SwmCommand(SWMPlugin plugin) {
         this.plugin = plugin;
-        Supplier<Collection<String>> configured = () -> plugin.getWorldsConfig().getWorlds();
-        Supplier<Collection<String>> loaded = SwmCommand::getBukkitWorldNames;
-        Supplier<Collection<String>> sources = () -> plugin.getLoaders().getNames();
-        Supplier<Collection<String>> none = Collections::emptyList;
+        Function<String[], Collection<String>> configured = args -> plugin.getWorldsConfig().getWorlds();
+        Function<String[], Collection<String>> loaded = args -> getBukkitWorldNames();
+        Function<String[], Collection<String>> resettable = args -> getResettableWorldNames();
+        Function<String[], Collection<String>> sources = args -> plugin.getLoaders().getNames();
+        Function<String[], Collection<String>> none = args -> Collections.emptyList();
 
-        register("help", "", "Shows this page.", null, 0, this::help);
-        register("version", "", "Shows the plugin version.", null, 0, this::version);
-        register("reload", "", "Reloads config.yml and worlds.yml.", "swm.reload", 0, this::reload);
-        register("goto", "<world> [player]", "Teleports you or someone else to a world.", "swm.goto", 1, this::goTo, loaded, SwmCommand::getPlayerNames);
-        register("list", "[slime] [page]", "Lists all loaded worlds.", "swm.worldlist", 0, this::list, () -> Collections.singletonList("slime"));
-        register("dslist", "<data-source> [page]", "Lists all worlds inside a data source.", "swm.dslist", 1, this::listSource, sources);
-        register("create", "<world> <data-source> [environment]", "Creates an empty world.", "swm.createworld", 2, this::create, none, sources,
-                () -> Arrays.asList("normal", "nether", "the_end"));
-        register("import", "<path-to-world> <data-source> [new-world-name]", "Converts a traditional world.", "swm.importworld", 2, this::importWorld, none, sources);
-        register("load", "<world>", "Loads a world.", "swm.loadworld", 1, this::load, configured);
-        register("load-template", "<template-world> <world>", "Loads a temporary copy of a world.", "swm.loadworld.template", 2, this::loadTemplate, configured);
-        register("clone", "<template-world> <world> [new-data-source]", "Clones a world and stores the clone.", "swm.cloneworld", 2, this::cloneWorld, configured, none, sources);
-        register("unload", "<world>", "Stores and unloads a world.", "swm.unloadworld", 1, this::unload, loaded);
-        register("save", "<world>", "Stores a loaded world.", "swm.saveworld", 1, this::save, loaded);
-        register("migrate", "<world> <new-data-source>", "Moves a world to another data source.", "swm.migrate", 2, this::migrate, configured, sources);
-        register("setspawn", "<world> [x] [y] [z]", "Changes the spawn point of a world.", "swm.setspawn", 1, this::setSpawn, loaded);
-        register("delete", "<world> [data-source]", "Deletes a world forever.", "swm.deleteworld", 1, this::delete, configured, sources);
+        register("help", null, 0, this::help);
+        register("version", null, 0, this::version);
+        register("reload", "swm.reload", 0, this::reload);
+        register("goto", "swm.goto", 1, this::goTo, loaded, args -> getPlayerNames());
+        register("list", "swm.worldlist", 0, this::list, args -> Collections.singletonList("slime"));
+        register("dslist", "swm.dslist", 1, this::listSource, sources);
+        register("create", "swm.createworld", 2, this::create, none, sources,
+                args -> WorldData.getSuggestions("environment"), args -> getBiomeNames());
+        register("add", "swm.addworld", 2, this::add, none, sources);
+        register("import", "swm.importworld", 2, this::importWorld, none, sources);
+        register("load", "swm.loadworld", 1, this::load, configured);
+        register("load-template", "swm.loadworld.template", 2, this::loadTemplate, configured);
+        register("clone", "swm.cloneworld", 2, this::cloneWorld, configured, none, sources);
+        register("unload", "swm.unloadworld", 1, this::unload, loaded);
+        register("save", "swm.saveworld", 1, this::save, loaded);
+        register("reset", "swm.reset", 1, this::reset, resettable);
+        register("rename", "swm.rename", 2, this::rename, configured);
+        register("migrate", "swm.migrate", 2, this::migrate, configured, sources);
+        register("setspawn", "swm.setspawn", 1, this::setSpawn, loaded);
+        register("settings", "swm.settings", 1, this::settings, configured);
+        register("set", "swm.set", 3, this::set, configured,
+                args -> WorldData.SETTINGS, SwmCommand::getSettingSuggestions);
+        register("gamerule", "swm.gamerule", 1, this::gameRule, configured,
+                args -> GameRules.getAll(Bukkit.getWorlds().get(0)).keySet(), args -> Arrays.asList("true", "false", UNSET));
+        register("delete", "swm.deleteworld", 1, this::delete, configured, sources);
     }
 
     @SafeVarargs
-    private final void register(String name, String arguments, String description, String permission, int minArgs, Action action,
-                                Supplier<Collection<String>>... completions) {
-        String usage = "/swm " + name + (arguments.isEmpty() ? "" : " " + arguments);
-        subcommands.put(name, new Subcommand(usage, description, permission, minArgs, action, Arrays.asList(completions)));
+    private final void register(String name, String permission, int minArgs, Action action,
+                                Function<String[], Collection<String>>... completions) {
+        subcommands.put(name, new Subcommand(name, permission, minArgs, action, Arrays.asList(completions)));
     }
 
     @Override
@@ -129,28 +152,28 @@ public final class SwmCommand implements TabExecutor {
         Subcommand subcommand = subcommands.get(args.length == 0 ? "help" : args[0].toLowerCase(Locale.ROOT));
 
         if (subcommand == null) {
-            error(sender, "Unknown command. Use /swm help to see all of them.");
+            Messages.send(sender, "error.unknown-command");
             return true;
         }
 
         if (!subcommand.isAllowed(sender)) {
-            error(sender, "You do not have permission to do this.");
+            Messages.send(sender, "error.no-permission");
             return true;
         }
 
         String[] arguments = args.length == 0 ? args : Arrays.copyOfRange(args, 1, args.length);
 
         if (arguments.length < subcommand.minArgs) {
-            error(sender, "Usage: " + subcommand.usage);
+            Messages.send(sender, "error.usage", "usage", "/swm " + subcommand.getUsage());
             return true;
         }
 
         try {
             subcommand.action.run(sender, arguments);
         } catch (CommandException ex) {
-            error(sender, ex.getMessage());
+            Messages.sendText(sender, ex.getMessage());
         } catch (Exception ex) {
-            fail(sender, "Something went wrong", ex);
+            fail(sender, Messages.get("problem.unexpected"), ex);
         }
 
         return true;
@@ -174,7 +197,7 @@ public final class SwmCommand implements TabExecutor {
         Subcommand subcommand = subcommands.get(args[0].toLowerCase(Locale.ROOT));
 
         if (subcommand != null && subcommand.isAllowed(sender) && args.length - 2 < subcommand.completions.size()) {
-            for (String suggestion : subcommand.completions.get(args.length - 2).get()) {
+            for (String suggestion : subcommand.completions.get(args.length - 2).apply(Arrays.copyOfRange(args, 1, args.length))) {
                 if (suggestion.toLowerCase(Locale.ROOT).startsWith(typed)) {
                     result.add(suggestion);
                 }
@@ -206,20 +229,55 @@ public final class SwmCommand implements TabExecutor {
         return names;
     }
 
-    private static void info(CommandSender sender, String message) {
-        sender.sendMessage(PREFIX + ChatColor.GRAY + message);
+    private List<String> getResettableWorldNames() {
+        List<String> names = new ArrayList<>();
+
+        for (SlimeWorld world : plugin.getLoadedWorlds()) {
+            if (world.isReadOnly()) {
+                names.add(world.getName());
+            }
+        }
+
+        return names;
     }
 
-    private static void success(CommandSender sender, String message) {
-        sender.sendMessage(PREFIX + ChatColor.GREEN + message);
+    private static List<String> getBiomeNames() {
+        List<String> names = new ArrayList<>();
+
+        for (String biome : VoidGenerators.getBiomes()) {
+            names.add(biome.startsWith("minecraft:") ? biome.substring("minecraft:".length()) : biome);
+        }
+
+        return names;
     }
 
-    private static void error(CommandSender sender, String message) {
-        sender.sendMessage(PREFIX + ChatColor.RED + message);
+    private static Collection<String> getSettingSuggestions(String[] args) {
+        String setting = findSetting(args[1]);
+        return setting == null ? Collections.<String>emptyList() : setting.equals("defaultBiome") ? getBiomeNames() : WorldData.getSuggestions(setting);
     }
 
-    private void fail(CommandSender sender, String message, Throwable ex) {
-        error(sender, message + ": " + SWMPlugin.describe(ex));
+    private static String findSetting(String name) {
+        for (String setting : WorldData.SETTINGS) {
+            if (setting.equalsIgnoreCase(name)) {
+                return setting;
+            }
+        }
+
+        return null;
+    }
+
+    private static String requireBiome(String name) {
+        String biome = VoidGenerators.findBiome(name);
+
+        if (biome == null) {
+            throw new CommandException("error.unknown-biome", "biome", name);
+        }
+
+        return biome;
+    }
+
+    private void fail(CommandSender sender, String problem, Throwable ex) {
+        Messages.send(sender, "error.failed", "problem", problem, "reason", SWMPlugin.describe(ex));
 
         Throwable cause = ex;
 
@@ -228,7 +286,7 @@ public final class SwmCommand implements TabExecutor {
         }
 
         if (!(cause instanceof SlimeException) && !(cause instanceof IllegalArgumentException)) {
-            plugin.getLogger().log(Level.SEVERE, message, ex);
+            plugin.getLogger().log(Level.SEVERE, ChatColor.stripColor(problem), ex);
         }
     }
 
@@ -236,7 +294,7 @@ public final class SwmCommand implements TabExecutor {
         SlimeLoader loader = plugin.getLoader(source);
 
         if (loader == null) {
-            throw new CommandException("Unknown data source " + source + ". Available ones: " + String.join(", ", plugin.getLoaders().getNames()));
+            throw new CommandException("error.unknown-source", "source", source, "sources", String.join(", ", plugin.getLoaders().getNames()));
         }
 
         return loader;
@@ -246,15 +304,30 @@ public final class SwmCommand implements TabExecutor {
         WorldData data = plugin.getWorldsConfig().get(worldName);
 
         if (data == null) {
-            throw new CommandException("World " + worldName + " is not inside worlds.yml.");
+            throw new CommandException("error.not-configured", "world", worldName);
         }
 
         return data;
     }
 
+    /**
+     * Returns whether the sender used the same command a moment ago. If not, they have to use it again.
+     */
+    private boolean confirm(CommandSender sender, String... command) {
+        String confirmation = String.join(" ", command);
+        Object[] previous = confirmations.remove(sender.getName());
+
+        if (previous != null && previous[0].equals(confirmation) && System.currentTimeMillis() - (Long) previous[1] <= CONFIRMATION_TIME) {
+            return true;
+        }
+
+        confirmations.put(sender.getName(), new Object[]{confirmation, System.currentTimeMillis()});
+        return false;
+    }
+
     private static void requireNotLoaded(String worldName) {
         if (Bukkit.getWorld(worldName) != null) {
-            throw new CommandException("There already is a loaded world called " + worldName + ".");
+            throw new CommandException("error.already-loaded", "world", worldName);
         }
     }
 
@@ -266,7 +339,7 @@ public final class SwmCommand implements TabExecutor {
         String key = worldName.toLowerCase(Locale.ROOT);
 
         if (!busyWorlds.add(key)) {
-            throw new CommandException("Something else is being done to world " + worldName + " right now, please wait.");
+            throw new CommandException("error.busy", "world", worldName);
         }
 
         CompletableFuture<T> future;
@@ -317,7 +390,7 @@ public final class SwmCommand implements TabExecutor {
         return plugin.asyncGenerateWorld(world).handle((result, ex) -> {
             if (ex != null || !result.isPresent()) {
                 plugin.getWorldManager().release((SlimeWorldImpl) world);
-                throw ex == null ? new IllegalArgumentException("Another plugin prevented it.")
+                throw ex == null ? new IllegalArgumentException(Messages.get("reason.cancelled"))
                         : ex instanceof RuntimeException ? (RuntimeException) ex : new IllegalStateException(ex);
             }
 
@@ -341,7 +414,7 @@ public final class SwmCommand implements TabExecutor {
     }
 
     private static SlimeWorld require(Optional<SlimeWorld> world) {
-        return world.orElseThrow(() -> new IllegalArgumentException("Another plugin prevented it."));
+        return world.orElseThrow(() -> new IllegalArgumentException(Messages.get("reason.cancelled")));
     }
 
     /**
@@ -351,7 +424,7 @@ public final class SwmCommand implements TabExecutor {
         World main = Bukkit.getWorlds().get(0);
 
         if (main.equals(world)) {
-            throw new CommandException("The main world can't be unloaded.");
+            throw new CommandException("error.main-world");
         }
 
         for (Player player : new ArrayList<>(world.getPlayers())) {
@@ -359,7 +432,7 @@ public final class SwmCommand implements TabExecutor {
         }
 
         if (!world.getPlayers().isEmpty()) {
-            throw new CommandException("There are players inside world " + world.getName() + " that couldn't be teleported out of it.");
+            throw new CommandException("error.players-inside", "world", world.getName());
         }
     }
 
@@ -376,38 +449,42 @@ public final class SwmCommand implements TabExecutor {
         }
 
         if (page < 1 || page > pages) {
-            throw new CommandException("There " + (pages == 1 ? "is only 1 page." : "are only " + pages + " pages."));
+            throw new CommandException("list.no-page", "pages", pages);
         }
 
-        info(sender, title + " (" + lines.size() + ") " + ChatColor.YELLOW + "[" + page + "/" + pages + "]");
+        Messages.send(sender, "list.header", "title", title, "count", lines.size(), "page", page, "pages", pages);
 
         for (String line : lines.subList((page - 1) * PAGE_SIZE, Math.min(lines.size(), page * PAGE_SIZE))) {
-            sender.sendMessage(ChatColor.GRAY + " - " + line);
+            if (!line.isEmpty()) {
+                sender.sendMessage(line);
+            }
         }
     }
 
     // Commands
 
     private void help(CommandSender sender, String[] args) {
-        info(sender, "Commands:");
+        Messages.send(sender, "help.title");
 
         for (Subcommand subcommand : subcommands.values()) {
             if (subcommand.isAllowed(sender)) {
-                sender.sendMessage(ChatColor.GRAY + " - " + ChatColor.AQUA + subcommand.usage + ChatColor.GRAY + " - " + subcommand.description);
+                Messages.sendLine(sender, "help.line", "usage", subcommand.getUsage(),
+                        "description", Messages.get("commands." + subcommand.name + ".description"));
             }
         }
     }
 
     private void version(CommandSender sender, String[] args) {
-        info(sender, "Revived Slime World Manager v" + plugin.getDescription().getVersion() + ", running on " + Bukkit.getBukkitVersion() + ".");
+        Messages.send(sender, "version", "version", plugin.getDescription().getVersion(), "server", Bukkit.getBukkitVersion());
     }
 
     private void reload(CommandSender sender, String[] args) {
         try {
             plugin.reloadConfigs();
-            success(sender, "Reloaded config.yml and worlds.yml. Changes to loaded worlds are applied the next time they're loaded.");
+            plugin.reloadMessages();
+            Messages.send(sender, "reload.done");
         } catch (IOException | InvalidConfigurationException ex) {
-            error(sender, "Failed to reload, so the previous configuration is still used: " + ex.getMessage());
+            Messages.send(sender, "reload.failed", "reason", ex.getMessage());
         }
     }
 
@@ -415,19 +492,19 @@ public final class SwmCommand implements TabExecutor {
         World world = Bukkit.getWorld(args[0]);
 
         if (world == null) {
-            throw new CommandException("World " + args[0] + " is not loaded.");
+            throw new CommandException("error.not-loaded", "world", args[0]);
         }
 
         Player target = args.length > 1 ? Bukkit.getPlayerExact(args[1]) : sender instanceof Player ? (Player) sender : null;
 
         if (target == null) {
-            throw new CommandException(args.length > 1 ? args[1] + " is not online." : "Which player should be teleported? /swm goto <world> <player>");
+            throw args.length > 1 ? new CommandException("goto.not-online", "player", args[1]) : new CommandException("goto.which-player");
         }
 
-        if (target.teleport(world.getSpawnLocation().add(0.5, 0, 0.5))) {
-            success(sender, "Teleported " + target.getName() + " to " + world.getName() + ".");
+        if (target.teleport(SpawnPoints.get(world, plugin.getWorldManager().getActiveWorld(world.getName())))) {
+            Messages.send(sender, "goto.done", "player", target.getName(), "world", world.getName());
         } else {
-            error(sender, "Could not teleport " + target.getName() + ".");
+            Messages.send(sender, "goto.failed", "player", target.getName());
         }
     }
 
@@ -440,14 +517,14 @@ public final class SwmCommand implements TabExecutor {
 
             if (slimeWorld != null) {
                 String source = plugin.getLoaderName(slimeWorld.getLoader());
-                lines.add(ChatColor.GREEN + world.getName() + ChatColor.GRAY + " (slime, " + (source == null ? "temporary" : source)
-                        + (slimeWorld.isReadOnly() && source != null ? ", read-only" : "") + ")");
+                String key = source == null ? "list.slime-world-temporary" : slimeWorld.isReadOnly() ? "list.slime-world-read-only" : "list.slime-world";
+                lines.add(Messages.get(key, "world", world.getName(), "source", source));
             } else if (!onlySlime) {
-                lines.add(ChatColor.YELLOW + world.getName());
+                lines.add(Messages.get("list.world", "world", world.getName()));
             }
         }
 
-        sendPage(sender, onlySlime ? "Loaded slime worlds" : "Loaded worlds", lines, args, onlySlime ? 1 : 0);
+        sendPage(sender, Messages.get(onlySlime ? "list.title-slime" : "list.title"), lines, args, onlySlime ? 1 : 0);
     }
 
     private void listSource(CommandSender sender, String[] args) {
@@ -456,7 +533,7 @@ public final class SwmCommand implements TabExecutor {
 
         async((s, a) -> names.addAll(loader.listWorlds())).whenComplete((result, ex) -> Bukkit.getScheduler().runTask(plugin, () -> {
             if (ex != null) {
-                fail(sender, "Failed to list the worlds inside " + args[0], ex);
+                fail(sender, Messages.get("problem.list", "source", args[0]), ex);
                 return;
             }
 
@@ -464,13 +541,13 @@ public final class SwmCommand implements TabExecutor {
             List<String> lines = new ArrayList<>();
 
             for (String name : names) {
-                lines.add((Bukkit.getWorld(name) == null ? ChatColor.YELLOW : ChatColor.GREEN) + name);
+                lines.add(Messages.get(Bukkit.getWorld(name) == null ? "list.stored-world" : "list.stored-world-loaded", "world", name));
             }
 
             try {
-                sendPage(sender, "Worlds inside " + args[0], lines, args, 1);
+                sendPage(sender, Messages.get("list.title-source", "source", args[0]), lines, args, 1);
             } catch (CommandException commandException) {
-                error(sender, commandException.getMessage());
+                Messages.sendText(sender, commandException.getMessage());
             }
         }));
     }
@@ -481,31 +558,35 @@ public final class SwmCommand implements TabExecutor {
         requireNotLoaded(worldName);
 
         if (plugin.getWorldsConfig().get(worldName) != null) {
-            throw new CommandException("There already is a world called " + worldName + " inside worlds.yml.");
+            throw new CommandException("error.already-configured", "world", worldName);
         }
 
         SlimeLoader loader = getLoader(args[1]);
         WorldData data = new WorldData();
         data.setDataSource(args[1]);
-        data.setSpawn(0.5, 64, 0.5);
+        data.setSpawn(0.5, 64, 0.5, 0);
 
         if (args.length > 2) {
             data.setEnvironment(args[2].toLowerCase(Locale.ROOT));
         }
 
-        SlimePropertyMap properties = data.toPropertyMap();
-        info(sender, "Creating world " + worldName + "...");
+        if (args.length > 3) {
+            data.setDefaultBiome(requireBiome(args[3]));
+        }
 
-        track(sender, worldName, "Failed to create world " + worldName,
+        SlimePropertyMap properties = data.toPropertyMap();
+        Messages.send(sender, "create.start", "world", worldName);
+
+        track(sender, worldName, Messages.get("problem.create", "world", worldName),
                 () -> plugin.asyncCreateEmptyWorld(loader, worldName, false, properties).thenCompose(world -> generateNew(require(world))), world -> {
                     // Something to stand on
                     world.getBlockAt(0, 63, 0).setType(Material.BEDROCK);
 
                     try {
                         plugin.getWorldsConfig().set(worldName, data);
-                        success(sender, "World " + worldName + " created. Use /swm goto " + worldName + " to get there.");
+                        Messages.send(sender, "create.done", "world", worldName);
                     } catch (IOException ex) {
-                        fail(sender, "The world has been created, but could not be added to worlds.yml", ex);
+                        fail(sender, Messages.get("problem.create-config"), ex);
                     }
                 });
     }
@@ -515,20 +596,62 @@ public final class SwmCommand implements TabExecutor {
         SlimeLoader loader = getLoader(args[1]);
         String worldName = args.length > 2 ? args[2] : directory.getName();
         SlimeWorldImpl.checkName(worldName);
-        info(sender, "Importing world " + directory.getName() + "...");
+        long size = WorldImporter.getSize(directory);
+
+        if (size > BIG_WORLD && !confirm(sender, "import", args[0], args[1], worldName)) {
+            Messages.send(sender, "import.too-big", "size", size / 1024 / 1024);
+            return;
+        }
+
+        Messages.send(sender, "import.start", "folder", directory.getName());
         long start = System.currentTimeMillis();
+        SlimeWorld[] imported = new SlimeWorld[1];
 
-        track(sender, worldName, "Failed to import world " + directory.getName(),
-                () -> plugin.asyncImportWorld(directory, worldName, loader), result -> {
-                    success(sender, "World " + worldName + " imported in " + (System.currentTimeMillis() - start) + "ms.");
+        track(sender, worldName, Messages.get("problem.import", "folder", directory.getName()),
+                () -> plugin.asyncImportWorld(directory, worldName, loader).thenCompose(result ->
+                        async((s, a) -> imported[0] = readTemplate(loader, worldName, new SlimePropertyMap()))), result -> {
+                    Messages.send(sender, "import.done", "world", worldName, "time", System.currentTimeMillis() - start);
+                    WorldData existing = plugin.getWorldsConfig().get(worldName);
 
-                    if (plugin.getWorldsConfig().get(worldName) == null) {
-                        info(sender, "Add it to worlds.yml and use /swm reload before loading it.");
+                    if (existing == null) {
+                        register(sender, worldName, new WorldData(args[1], imported[0].getPropertyMap()));
+                    } else if (!existing.getDataSource().equals(args[1])) {
+                        Messages.send(sender, "import.other-source", "source", existing.getDataSource());
                     }
 
                     if (new File(Bukkit.getWorldContainer(), worldName).exists()) {
-                        info(sender, "The original folder has the same name, so rename it or move it somewhere else first.");
+                        Messages.send(sender, "import.same-folder");
                     }
+                });
+    }
+
+    /**
+     * Adds a world that is stored, but not loaded, to worlds.yml.
+     */
+    private void register(CommandSender sender, String worldName, WorldData data) {
+        try {
+            plugin.getWorldsConfig().set(worldName, data);
+            Messages.send(sender, "add.done", "world", worldName);
+        } catch (IOException ex) {
+            fail(sender, Messages.get("problem.add-config"), ex);
+        }
+    }
+
+    private void add(CommandSender sender, String[] args) {
+        String worldName = args[0];
+        SlimeWorldImpl.checkName(worldName);
+        SlimeLoader loader = getLoader(args[1]);
+
+        if (plugin.getWorldsConfig().get(worldName) != null) {
+            throw new CommandException("error.already-configured", "world", worldName);
+        }
+
+        SlimeWorld[] world = new SlimeWorld[1];
+
+        track(sender, worldName, Messages.get("problem.add", "world", worldName),
+                () -> async((s, a) -> world[0] = readTemplate(loader, worldName, new SlimePropertyMap())), result -> {
+                    Messages.send(sender, "add.found", "world", worldName, "source", args[1]);
+                    register(sender, worldName, new WorldData(args[1], world[0].getPropertyMap()));
                 });
     }
 
@@ -538,12 +661,12 @@ public final class SwmCommand implements TabExecutor {
         WorldData data = getConfig(worldName);
         SlimeLoader loader = getLoader(data.getDataSource());
         SlimePropertyMap properties = data.toPropertyMap();
-        info(sender, "Loading world " + worldName + "...");
+        Messages.send(sender, "load.start", "world", worldName);
         long start = System.currentTimeMillis();
 
-        track(sender, worldName, "Failed to load world " + worldName,
+        track(sender, worldName, Messages.get("problem.load", "world", worldName),
                 () -> plugin.asyncLoadWorld(loader, worldName, data.isReadOnly(), properties).thenCompose(world -> generate(require(world))),
-                world -> success(sender, "World " + worldName + " loaded in " + (System.currentTimeMillis() - start) + "ms."));
+                world -> Messages.send(sender, "load.done", "world", worldName, "time", System.currentTimeMillis() - start));
     }
 
     /**
@@ -560,13 +683,13 @@ public final class SwmCommand implements TabExecutor {
         WorldData data = getConfig(args[0]);
         SlimeLoader loader = getLoader(data.getDataSource());
         SlimePropertyMap properties = data.toPropertyMap();
-        info(sender, "Loading a copy of world " + args[0] + "...");
+        Messages.send(sender, "load-template.start", "template", args[0]);
         long start = System.currentTimeMillis();
 
-        track(sender, worldName, "Failed to load a copy of world " + args[0], () -> {
+        track(sender, worldName, Messages.get("problem.load-template", "template", args[0]), () -> {
             SlimeWorld[] copy = new SlimeWorld[1];
             return async((s, a) -> copy[0] = readTemplate(loader, args[0], properties).clone(worldName)).thenCompose(result -> generate(copy[0]));
-        }, world -> success(sender, "World " + worldName + " loaded in " + (System.currentTimeMillis() - start) + "ms. Changes to it will not be stored."));
+        }, world -> Messages.send(sender, "load-template.done", "world", worldName, "template", args[0], "time", System.currentTimeMillis() - start));
     }
 
     private void cloneWorld(CommandSender sender, String[] args) {
@@ -576,25 +699,25 @@ public final class SwmCommand implements TabExecutor {
         WorldData data = getConfig(args[0]);
 
         if (plugin.getWorldsConfig().get(worldName) != null) {
-            throw new CommandException("There already is a world called " + worldName + " inside worlds.yml.");
+            throw new CommandException("error.already-configured", "world", worldName);
         }
 
         SlimeLoader loader = getLoader(data.getDataSource());
         String source = args.length > 2 ? args[2] : data.getDataSource();
         SlimeLoader newLoader = getLoader(source);
         SlimePropertyMap properties = data.toPropertyMap();
-        info(sender, "Cloning world " + args[0] + "...");
+        Messages.send(sender, "clone.start", "template", args[0]);
 
-        track(sender, worldName, "Failed to clone world " + args[0], () -> {
+        track(sender, worldName, Messages.get("problem.clone", "template", args[0]), () -> {
             SlimeWorld[] clone = new SlimeWorld[1];
             return async((s, a) -> clone[0] = readTemplate(loader, args[0], properties).clone(worldName, newLoader)).thenCompose(result -> generateNew(clone[0]));
         }, world -> {
             try {
                 data.setDataSource(source);
                 plugin.getWorldsConfig().set(worldName, data);
-                success(sender, "World " + args[0] + " cloned to " + worldName + ".");
+                Messages.send(sender, "clone.done", "template", args[0], "world", worldName);
             } catch (IOException ex) {
-                fail(sender, "The world has been cloned, but could not be added to worlds.yml", ex);
+                fail(sender, Messages.get("problem.clone-config"), ex);
             }
         });
     }
@@ -603,7 +726,7 @@ public final class SwmCommand implements TabExecutor {
         World world = Bukkit.getWorld(args[0]);
 
         if (world == null) {
-            throw new CommandException("World " + args[0] + " is not loaded.");
+            throw new CommandException("error.not-loaded", "world", args[0]);
         }
 
         evacuate(world);
@@ -611,26 +734,51 @@ public final class SwmCommand implements TabExecutor {
 
         if (plugin.getWorldManager().getActiveWorld(worldName) == null) {
             if (Bukkit.unloadWorld(world, true)) {
-                success(sender, "World " + worldName + " unloaded.");
+                Messages.send(sender, "unload.done", "world", worldName);
             } else {
-                error(sender, "The server refused to unload world " + worldName + ".");
+                Messages.send(sender, "unload.refused", "world", worldName);
             }
 
             return;
         }
 
-        track(sender, worldName, "Failed to store world " + worldName, () -> plugin.unloadWorld(worldName, true), unloaded -> {
+        track(sender, worldName, Messages.get("problem.unload", "world", worldName), () -> plugin.unloadWorld(worldName, true), unloaded -> {
             if (unloaded) {
-                success(sender, "World " + worldName + " unloaded.");
+                Messages.send(sender, "unload.done", "world", worldName);
             } else {
-                error(sender, "The server refused to unload world " + worldName + ".");
+                Messages.send(sender, "unload.refused", "world", worldName);
             }
         });
     }
 
+    private void reset(CommandSender sender, String[] args) {
+        World world = Bukkit.getWorld(args[0]);
+        SlimeWorldImpl slimeWorld = plugin.getWorldManager().getActiveWorld(args[0]);
+
+        if (world == null || slimeWorld == null) {
+            throw new CommandException("error.not-slime-world", "world", args[0]);
+        }
+
+        String worldName = slimeWorld.getName();
+
+        if (slimeWorld.isPersistent()) {
+            throw new CommandException("reset.not-possible", "world", worldName);
+        }
+
+        // Settings that were changed since the world was loaded take effect, too
+        WorldData data = slimeWorld.getLoader() == null ? null : plugin.getWorldsConfig().get(worldName);
+        boolean configured = data != null && plugin.getLoader(data.getDataSource()) == slimeWorld.getLoader();
+        SlimePropertyMap properties = configured ? data.toPropertyMap() : null;
+        evacuate(world);
+        long start = System.currentTimeMillis();
+
+        track(sender, worldName, Messages.get("problem.reset", "world", worldName), () -> plugin.resetWorld(worldName, properties),
+                result -> Messages.send(sender, "reset.done", "world", worldName, "time", System.currentTimeMillis() - start));
+    }
+
     private void save(CommandSender sender, String[] args) {
-        track(sender, args[0], "Failed to save world " + args[0], () -> plugin.saveWorld(args[0]),
-                result -> success(sender, "World " + args[0] + " saved."));
+        track(sender, args[0], Messages.get("problem.save", "world", args[0]), () -> plugin.saveWorld(args[0]),
+                result -> Messages.send(sender, "save.done", "world", args[0]));
     }
 
     private void migrate(CommandSender sender, String[] args) {
@@ -640,18 +788,63 @@ public final class SwmCommand implements TabExecutor {
         SlimeLoader newLoader = getLoader(args[1]);
 
         if (loader == newLoader) {
-            throw new CommandException("World " + worldName + " already is inside " + args[1] + ".");
+            throw new CommandException("migrate.same-source", "world", worldName, "source", args[1]);
         }
 
-        info(sender, "Moving world " + worldName + " to " + args[1] + "...");
+        Messages.send(sender, "migrate.start", "world", worldName, "source", args[1]);
 
-        track(sender, worldName, "Failed to move world " + worldName, () -> plugin.asyncMigrateWorld(worldName, loader, newLoader), result -> {
+        track(sender, worldName, Messages.get("problem.migrate", "world", worldName), () -> plugin.asyncMigrateWorld(worldName, loader, newLoader), result -> {
             try {
                 data.setDataSource(args[1]);
                 plugin.getWorldsConfig().set(worldName, data);
-                success(sender, "World " + worldName + " moved to " + args[1] + ".");
+                Messages.send(sender, "migrate.done", "world", worldName, "source", args[1]);
             } catch (IOException ex) {
-                fail(sender, "The world has been moved, but worlds.yml could not be updated", ex);
+                fail(sender, Messages.get("problem.migrate-config"), ex);
+            }
+        });
+    }
+
+    private void rename(CommandSender sender, String[] args) {
+        String worldName = args[0];
+        String newName = args[1];
+        SlimeWorldImpl.checkName(newName);
+        WorldData data = getConfig(worldName);
+        SlimeLoader loader = getLoader(data.getDataSource());
+
+        if (Bukkit.getWorld(worldName) != null) {
+            throw new CommandException("error.unload-first", "world", worldName);
+        }
+
+        requireNotLoaded(newName);
+
+        if (plugin.getWorldsConfig().get(newName) != null) {
+            throw new CommandException("error.already-configured", "world", newName);
+        }
+
+        Messages.send(sender, "rename.start", "world", worldName, "name", newName);
+
+        // Nothing else must be done to a world with the new name in the meantime, either
+        track(sender, newName, Messages.get("problem.rename", "world", worldName, "name", newName), () -> {
+            CompletableFuture<Void> future = new CompletableFuture<>();
+
+            track(sender, worldName, null, () -> {
+                plugin.asyncRenameWorld(worldName, newName, loader).whenComplete((result, ex) -> {
+                    if (ex == null) {
+                        future.complete(null);
+                    } else {
+                        future.completeExceptionally(ex);
+                    }
+                });
+                return future.handle((result, ex) -> null);
+            }, result -> { });
+
+            return future;
+        }, result -> {
+            try {
+                plugin.getWorldsConfig().rename(worldName, newName);
+                Messages.send(sender, "rename.done", "world", worldName, "name", newName);
+            } catch (IOException ex) {
+                fail(sender, Messages.get("problem.rename-config"), ex);
             }
         });
     }
@@ -660,44 +853,228 @@ public final class SwmCommand implements TabExecutor {
         World world = Bukkit.getWorld(args[0]);
 
         if (world == null) {
-            throw new CommandException("World " + args[0] + " is not loaded.");
+            throw new CommandException("error.not-loaded", "world", args[0]);
         }
 
+        SlimeWorld slimeWorld = plugin.getWorldManager().getActiveWorld(world.getName());
+        SlimePropertyMap properties = slimeWorld == null ? new SlimePropertyMap() : slimeWorld.getPropertyMap();
         double x, y, z;
+        float yaw = properties.getValue(SlimeProperties.SPAWN_YAW);
 
         if (args.length >= 4) {
             try {
                 x = Double.parseDouble(args[1]);
                 y = Double.parseDouble(args[2]);
                 z = Double.parseDouble(args[3]);
+                yaw = args.length > 4 ? Float.parseFloat(args[4]) : yaw;
             } catch (NumberFormatException ex) {
-                throw new CommandException("These are not valid coordinates.");
+                throw new CommandException("setspawn.invalid");
+            }
+
+            if (Double.isNaN(x + y + z + yaw) || Double.isInfinite(x + y + z + yaw)) {
+                throw new CommandException("setspawn.invalid");
             }
         } else if (args.length == 1 && sender instanceof Player && ((Player) sender).getWorld().equals(world)) {
             Location location = ((Player) sender).getLocation();
             x = location.getX();
             y = location.getY();
             z = location.getZ();
+            yaw = Math.round(location.getYaw());
         } else {
-            throw new CommandException("Stand inside the world, or use /swm setspawn <world> <x> <y> <z>.");
+            throw new CommandException("setspawn.where");
         }
 
-        world.setSpawnLocation((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-        SlimeWorld slimeWorld = plugin.getWorldManager().getActiveWorld(world.getName());
+        properties.setValue(SlimeProperties.SPAWN_X, (int) Math.floor(x));
+        properties.setValue(SlimeProperties.SPAWN_Y, (int) Math.floor(y));
+        properties.setValue(SlimeProperties.SPAWN_Z, (int) Math.floor(z));
+        properties.setValue(SlimeProperties.SPAWN_YAW, yaw);
+        SpawnPoints.apply(world, properties);
+        WorldData data = slimeWorld == null ? null : plugin.getWorldsConfig().get(world.getName());
 
-        if (slimeWorld != null) {
-            slimeWorld.getPropertyMap().setValue(SlimeProperties.SPAWN_X, (int) Math.floor(x));
-            slimeWorld.getPropertyMap().setValue(SlimeProperties.SPAWN_Y, (int) Math.floor(y));
-            slimeWorld.getPropertyMap().setValue(SlimeProperties.SPAWN_Z, (int) Math.floor(z));
-            WorldData data = plugin.getWorldsConfig().get(world.getName());
+        if (data != null) {
+            data.setSpawn(x, y, z, yaw);
+            plugin.getWorldsConfig().set(world.getName(), data);
+        }
 
-            if (data != null) {
-                data.setSpawn(x, y, z);
-                plugin.getWorldsConfig().set(world.getName(), data);
+        Messages.send(sender, "setspawn.done", "world", world.getName());
+    }
+
+    /**
+     * Returns the name of a loaded world the way it's really written, or the given one if it's not loaded.
+     */
+    private String getExactName(String worldName) {
+        SlimeWorldImpl world = plugin.getWorldManager().getActiveWorld(worldName);
+        return world == null ? worldName : world.getName();
+    }
+
+    /**
+     * Returns the settings of a world inside worlds.yml, or the current ones of a loaded world that isn't in there.
+     */
+    private WorldData getSettings(String worldName, SlimeWorld active) {
+        WorldData data = plugin.getWorldsConfig().get(worldName);
+        return data == null && active != null ? new WorldData("", active.getPropertyMap()) : getConfig(worldName);
+    }
+
+    private void settings(CommandSender sender, String[] args) {
+        String worldName = getExactName(args[0]);
+        WorldData data = getSettings(worldName, plugin.getWorldManager().getActiveWorld(worldName));
+        Messages.send(sender, "settings.title", "world", worldName);
+
+        for (String setting : WorldData.SETTINGS) {
+            Messages.sendLine(sender, "settings.setting", "setting", setting, "value", data.getSetting(setting));
+        }
+
+        for (Map.Entry<String, String> rule : data.getGameRules().entrySet()) {
+            Messages.sendLine(sender, "settings.game-rule", "rule", rule.getKey(), "value", rule.getValue());
+        }
+    }
+
+    private void set(CommandSender sender, String[] args) throws IOException {
+        String worldName = getExactName(args[0]);
+        String setting = findSetting(args[1]);
+
+        if (setting == null) {
+            throw new CommandException("set.unknown", "setting", args[1], "settings", String.join(", ", WorldData.SETTINGS));
+        }
+
+        SlimeWorldImpl active = plugin.getWorldManager().getActiveWorld(worldName);
+        WorldData data = getSettings(worldName, active);
+        boolean stored = plugin.getWorldsConfig().get(worldName) != null;
+        // Save bounds can contain spaces
+        String value = String.join(" ", Arrays.copyOfRange(args, 2, args.length));
+
+        if (setting.equals("defaultBiome")) {
+            value = requireBiome(value);
+        }
+
+        try {
+            data.setSetting(setting, value);
+        } catch (IllegalArgumentException ex) {
+            throw new CommandException("set.invalid", "setting", setting, "reason", ex.getMessage());
+        }
+
+        if (stored) {
+            plugin.getWorldsConfig().set(worldName, data);
+        }
+
+        boolean applied = active != null && applySetting(active, Bukkit.getWorld(worldName), data.toPropertyMap(), setting);
+
+        if (!stored && (!applied || setting.equals("loadOnStartup"))) {
+            throw new CommandException("set.not-possible", "world", worldName, "setting", setting);
+        }
+
+        Messages.send(sender, active == null || applied ? "set.done" : "set.done-later", "setting", setting, "world", worldName,
+                "value", data.getSetting(setting));
+    }
+
+    /**
+     * Applies a setting to a loaded world.
+     *
+     * @return whether that's possible without loading the world again.
+     */
+    private static boolean applySetting(SlimeWorld slimeWorld, World world, SlimePropertyMap properties, String setting) {
+        SlimePropertyMap current = slimeWorld.getPropertyMap();
+
+        switch (setting) {
+            case "difficulty":
+                copy(properties, current, SlimeProperties.DIFFICULTY);
+                world.setDifficulty(Difficulty.valueOf(properties.getValue(SlimeProperties.DIFFICULTY).toUpperCase(Locale.ROOT)));
+                return true;
+            case "allowMonsters":
+            case "allowAnimals":
+                copy(properties, current, setting.equals("allowMonsters") ? SlimeProperties.ALLOW_MONSTERS : SlimeProperties.ALLOW_ANIMALS);
+                world.setSpawnFlags(current.getValue(SlimeProperties.ALLOW_MONSTERS), current.getValue(SlimeProperties.ALLOW_ANIMALS));
+                return true;
+            case "pvp":
+                copy(properties, current, SlimeProperties.PVP);
+                world.setPVP(properties.getValue(SlimeProperties.PVP));
+                return true;
+            case "saveBounds":
+                copy(properties, current, SlimeProperties.SAVE_MIN_X);
+                copy(properties, current, SlimeProperties.SAVE_MIN_Z);
+                copy(properties, current, SlimeProperties.SAVE_MAX_X);
+                copy(properties, current, SlimeProperties.SAVE_MAX_Z);
+                copy(properties, current, SlimeProperties.SHOULD_LIMIT_SAVE);
+                return true;
+            case "loadOnStartup":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static <T> void copy(SlimePropertyMap from, SlimePropertyMap to, SlimeProperty<T> property) {
+        to.setValue(property, from.getValue(property));
+    }
+
+    private void gameRule(CommandSender sender, String[] args) throws IOException {
+        String worldName = getExactName(args[0]);
+        SlimeWorldImpl active = plugin.getWorldManager().getActiveWorld(worldName);
+        WorldData data = getSettings(worldName, active);
+
+        if (args.length == 1) {
+            Messages.send(sender, data.getGameRules().isEmpty() ? "gamerule.none" : "gamerule.title", "world", worldName);
+
+            for (Map.Entry<String, String> rule : data.getGameRules().entrySet()) {
+                Messages.sendLine(sender, "gamerule.line", "rule", rule.getKey(), "value", rule.getValue());
+            }
+
+            return;
+        }
+
+        // All worlds have the same rules, so the main world can be used to look them up
+        World world = active == null ? Bukkit.getWorlds().get(0) : Bukkit.getWorld(worldName);
+        String rule = GameRules.find(world, args[1]);
+
+        if (rule == null) {
+            throw new CommandException("gamerule.unknown", "rule", args[1]);
+        }
+
+        String configured = null;
+
+        for (Map.Entry<String, String> entry : data.getGameRules().entrySet()) {
+            if (rule.equals(GameRules.find(world, entry.getKey()))) {
+                configured = entry.getValue();
             }
         }
 
-        success(sender, "Changed the spawn point of world " + world.getName() + ".");
+        if (args.length == 2) {
+            Messages.send(sender, "gamerule.value", "rule", rule, "world", worldName, "value", active != null ? GameRules.get(world, rule)
+                    : configured != null ? configured : Messages.get("gamerule.no-value"));
+            return;
+        }
+
+        boolean unset = args[2].equalsIgnoreCase(UNSET);
+        String value = unset ? null : GameRules.parseValue(world, rule, args[2]);
+
+        if (!unset && value == null) {
+            throw new CommandException("gamerule.invalid", "value", args[2], "rule", rule);
+        }
+
+        if (!unset && active != null) {
+            GameRules.setAll(world, Collections.singletonMap(rule, value));
+
+            if (!value.equals(GameRules.get(world, rule))) {
+                throw new CommandException("gamerule.refused", "value", value, "rule", rule);
+            }
+        }
+
+        // The same rule can be in there with its name from an older version
+        data.getGameRules().keySet().removeIf(name -> rule.equals(GameRules.find(world, name)));
+
+        if (!unset) {
+            data.getGameRules().put(rule, value);
+        }
+
+        if (active != null) {
+            active.getPropertyMap().setValue(SlimeProperties.GAME_RULES, data.getGameRules());
+        }
+
+        if (plugin.getWorldsConfig().get(worldName) != null) {
+            plugin.getWorldsConfig().set(worldName, data);
+        }
+
+        Messages.send(sender, unset ? "gamerule.unset" : "gamerule.done", "rule", rule, "world", worldName, "value", value);
     }
 
     private void delete(CommandSender sender, String[] args) throws IOException {
@@ -706,17 +1083,14 @@ public final class SwmCommand implements TabExecutor {
         WorldData data = plugin.getWorldsConfig().get(worldName);
 
         if (data == null && args.length < 2) {
-            throw new CommandException("World " + worldName + " is not inside worlds.yml, so you have to specify its data source.");
+            throw new CommandException("delete.which-source", "world", worldName);
         }
 
         String source = args.length > 1 ? args[1] : data.getDataSource();
         SlimeLoader loader = getLoader(source);
-        String confirmation = worldName + "/" + source;
-        Object[] previous = confirmations.remove(sender.getName());
 
-        if (previous == null || !previous[0].equals(confirmation) || System.currentTimeMillis() - (Long) previous[1] > CONFIRMATION_TIME) {
-            confirmations.put(sender.getName(), new Object[]{confirmation, System.currentTimeMillis()});
-            error(sender, "This deletes world " + worldName + " from " + source + ", and it can't be undone. Use the same command again to confirm it.");
+        if (!confirm(sender, "delete", worldName, source)) {
+            Messages.send(sender, "delete.confirm", "world", worldName, "source", source);
             return;
         }
 
@@ -727,17 +1101,17 @@ public final class SwmCommand implements TabExecutor {
             evacuate(Bukkit.getWorld(worldName));
         }
 
-        track(sender, worldName, "Failed to delete world " + worldName, () -> {
+        track(sender, worldName, Messages.get("problem.delete", "world", worldName), () -> {
             CompletableFuture<Boolean> unloaded = unload ? plugin.unloadWorld(worldName, false) : CompletableFuture.completedFuture(true);
 
             return unloaded.thenCompose(result -> {
                 if (!result) {
-                    throw new IllegalArgumentException("The server refused to unload it.");
+                    throw new IllegalArgumentException(Messages.get("reason.not-unloaded"));
                 }
 
                 return async((s, a) -> {
                     if (loader.isWorldLocked(worldName)) {
-                        throw new IllegalArgumentException("It's being used by another server.");
+                        throw new IllegalArgumentException(Messages.get("reason.used-by-server"));
                     }
 
                     loader.deleteWorld(worldName);
@@ -749,9 +1123,9 @@ public final class SwmCommand implements TabExecutor {
                     plugin.getWorldsConfig().remove(worldName);
                 }
 
-                success(sender, "World " + worldName + " deleted.");
+                Messages.send(sender, "delete.done", "world", worldName);
             } catch (IOException ex) {
-                fail(sender, "The world has been deleted, but could not be removed from worlds.yml", ex);
+                fail(sender, Messages.get("problem.delete-config"), ex);
             }
         });
     }

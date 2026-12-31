@@ -3,6 +3,7 @@ package com.grinderwolf.swm.api;
 import com.grinderwolf.swm.api.exceptions.*;
 import com.grinderwolf.swm.api.loaders.SlimeLoader;
 import com.grinderwolf.swm.api.world.SlimeWorld;
+import com.grinderwolf.swm.api.world.WorldConfigs;
 import com.grinderwolf.swm.api.world.properties.SlimePropertyMap;
 
 import org.bukkit.World;
@@ -140,6 +141,18 @@ public interface SlimePlugin {
 
     CompletableFuture<Void> asyncMigrateWorld(String worldName, SlimeLoader currentLoader, SlimeLoader newLoader);
 
+    /**
+     * Changes the name of a stored world. It must not be loaded, by this server or any other one.
+     * worlds.yml is not changed, use {@link #getWorldConfigs()} for that.
+     *
+     * @param worldName the current name of the world.
+     * @param newName   the new name of the world.
+     * @param loader    the data source the world is stored in.
+     * @return a future that fails with a {@link WorldAlreadyExistsException} if the new name is taken, a
+     * {@link WorldInUseException} if the world is being used, or an {@link UnknownWorldException} if there is no such world.
+     */
+    CompletableFuture<Void> asyncRenameWorld(String worldName, String newName, SlimeLoader loader);
+
     CompletableFuture<Void> asyncImportWorld(File worldDir, String worldName, SlimeLoader loader);
 
     /**
@@ -166,4 +179,20 @@ public interface SlimePlugin {
      * if the server refused to unload the world.
      */
     CompletableFuture<Boolean> unloadWorld(String worldName, boolean save);
+
+    /**
+     * Unloads a world which is either read-only or not stored anywhere, and loads it again the way it originally was.
+     * This method must be called on the main thread, and no players can be inside the world.
+     *
+     * @return a future completed once the world is loaded again. It fails with an {@link IllegalArgumentException} if there
+     * are players inside the world, or if the server or another plugin prevented it.
+     *
+     * @throws IllegalArgumentException if the world is not loaded, or if its changes are stored.
+     */
+    CompletableFuture<World> resetWorld(String worldName);
+
+    /**
+     * Gives access to the worlds inside worlds.yml, which are the ones known to the commands.
+     */
+    WorldConfigs getWorldConfigs();
 }

@@ -25,6 +25,12 @@ permissions:
       swm.createworld: true
       swm.unloadworld: true
       swm.migrate: true
+      swm.rename: true
       swm.saveworld: true
       swm.setspawn: true
       swm.deleteworld: true
+      swm.addworld: true
+      swm.reset: true
+      swm.settings: true
+      swm.set: true
+      swm.gamerule: true

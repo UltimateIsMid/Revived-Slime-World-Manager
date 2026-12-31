@@ -4,15 +4,26 @@
 # worlds:
 #   lobby:
 #     source: file
-#     spawn: 0.5, 64, 0.5
+#     # The last number is the direction players face, and can be left out
+#     spawn: 0.5, 64, 0.5, 90
 #     difficulty: peaceful
 #     allowMonsters: false
 #     allowAnimals: false
 #     pvp: false
+#     # Whether end worlds have an ender dragon
+#     dragonBattle: false
 #     environment: normal
 #     worldType: default
 #     defaultBiome: minecraft:plains
+#     # Only stores these chunks (minX, minZ, maxX, maxZ) and forgets all others. A chunk is 16 blocks wide!
+#     saveBounds: -8, -8, 7, 7
 #     loadOnStartup: true
 #     readOnly: true
+#     # Set every time the world is loaded
+#     gameRules:
+#       doDaylightCycle: false
+#   # Slashes put worlds into sub-folders
+#   bedwars/solo/map1:
+#     source: file
 
 worlds: {}

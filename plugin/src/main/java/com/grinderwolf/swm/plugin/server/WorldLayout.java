@@ -61,6 +61,13 @@ public enum WorldLayout {
     };
 
     /**
+     * Returns the folder that contains all worlds.
+     */
+    public File getContainer() {
+        return getRoot("any").getParentFile();
+    }
+
+    /**
      * Returns the folder that contains everything the server stores of a world.
      */
     public abstract File getRoot(String worldName);

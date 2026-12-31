@@ -41,6 +41,7 @@ public final class ChunkFlusher {
             if (flushingSave != null) { // 1.14+
                 world.setAutoSave(true);
                 flushingSave.invoke(handle, null, true, false);
+                waitForPaper(handle);
                 return;
             }
 
@@ -83,6 +84,40 @@ public final class ChunkFlusher {
         }
 
         return null;
+    }
+
+    /**
+     * Waits until everything that belongs to a world has been written, after it was unloaded by someone else.
+     */
+    public void finishWrites(Object handle) {
+        try {
+            waitForPaper(handle);
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            logger.log(Level.WARNING, "Failed to wait for chunks to be written", ex);
+        }
+    }
+
+    /**
+     * Paper 1.14 to 1.18 has a single thread that writes the chunks and entities of all worlds. It can still be busy
+     * when a world has been saved, or even unloaded.
+     */
+    private static void waitForPaper(Object handle) throws ReflectiveOperationException {
+        Class<?> holder;
+
+        try {
+            holder = Class.forName("com.destroystokyo.paper.io.PaperFileIOThread$Holder", true, handle.getClass().getClassLoader());
+        } catch (ClassNotFoundException ex) { // Spigot, or another version
+            return;
+        }
+
+        Field field = holder.getDeclaredField("INSTANCE");
+        field.setAccessible(true);
+        Object thread = field.get(null);
+
+        // The next versions still have the thread, but never start it. Waiting for it would take forever
+        if (((Thread) thread).isAlive()) {
+            thread.getClass().getMethod("flush").invoke(thread);
+        }
     }
 
     private static Class<?> findServerClass(Class<?> handle, String name) {

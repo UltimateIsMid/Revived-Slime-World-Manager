@@ -31,6 +31,9 @@ dependencies {
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     testImplementation(spigot8) { isTransitive = false }
+    testRuntimeOnly("org.yaml:snakeyaml:1.15") // Included in every server, just like the other two
+    testRuntimeOnly("com.google.guava:guava:17.0")
+    testRuntimeOnly("commons-lang:commons-lang:2.6")
     testImplementation("com.github.fppt:jedis-mock:1.1.13") { exclude(group = "redis.clients") }
     testImplementation("de.bwaldvogel:mongo-java-server:1.47.0")
     testImplementation("org.lz4:lz4-java:1.8.0")

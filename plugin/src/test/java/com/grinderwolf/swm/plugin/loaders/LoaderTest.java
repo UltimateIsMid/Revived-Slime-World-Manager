@@ -14,6 +14,9 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.Closeable;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 import java.util.logging.Logger;
 
@@ -30,6 +33,7 @@ class LoaderTest {
     void file(@TempDir Path folder) throws Exception {
         check(new FileLoader(folder.toFile()), new FileLoader(folder.toFile()));
         assertFalse(Files.exists(folder.resolve("world.slime.tmp")));
+        assertFalse(Files.exists(folder.resolve("world")), "Empty sub-folders are deleted");
     }
 
     @Test
@@ -112,6 +116,21 @@ class LoaderTest {
         assertThrows(WorldInUseException.class, () -> second.loadWorld("new", false));
         first.unlockWorld("new");
         first.deleteWorld("new");
+
+        // Names with slashes, one of which is also the name of a world
+        first.saveWorld("world/solo/map.1", small, true);
+        first.saveWorld("world/solo", big, false);
+        List<String> worlds = new ArrayList<>(second.listWorlds());
+        Collections.sort(worlds);
+        assertEquals("[world, world/solo, world/solo/map.1]", worlds.toString());
+        assertThrows(WorldInUseException.class, () -> second.loadWorld("world/solo/map.1", false));
+        assertArrayEquals(small, second.loadWorld("world/solo/map.1", true));
+        assertArrayEquals(big, second.loadWorld("world/solo", false));
+        second.unlockWorld("world/solo");
+        first.unlockWorld("world/solo/map.1");
+        second.deleteWorld("world/solo/map.1");
+        assertTrue(first.worldExists("world/solo"));
+        second.deleteWorld("world/solo");
 
         second.deleteWorld("world");
         assertFalse(first.worldExists("world"));

@@ -16,13 +16,16 @@ import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Stores every world in a single file. Locks are held on separate files, so they survive replacing the
+ * Stores every world in a single file. Worlds with slashes inside their name end up in sub-folders. Locks are held on separate files, so they survive replacing the
  * world file, and are released by the operating system if the server crashes.
  */
 public final class FileLoader implements SlimeLoader, Closeable {
@@ -41,6 +44,13 @@ public final class FileLoader implements SlimeLoader, Closeable {
 
     private Path file(String worldName) {
         return new File(worldDir, worldName + EXTENSION).toPath();
+    }
+
+    /**
+     * Locks don't need sub-folders. World names can't contain percent signs, so there are no conflicts.
+     */
+    private File lockFile(String worldName) {
+        return new File(lockDir, worldName.replace('/', '%'));
     }
 
     private Path existingFile(String worldName) throws UnknownWorldException {
@@ -77,17 +87,36 @@ public final class FileLoader implements SlimeLoader, Closeable {
 
     @Override
     public List<String> listWorlds() throws IOException {
-        String[] files = worldDir.list((dir, name) -> name.endsWith(EXTENSION));
-
-        if (files == null) {
+        if (!worldDir.isDirectory()) {
             throw new NotDirectoryException(worldDir.getPath());
         }
 
+        Path root = worldDir.toPath().toRealPath(); // The folder itself can be a link
         List<String> worlds = new ArrayList<>();
 
-        for (String file : files) {
-            worlds.add(file.substring(0, file.length() - EXTENSION.length()));
-        }
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
+                boolean hidden = !directory.equals(root) && directory.getFileName().toString().startsWith(".");
+                return hidden ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                String name = root.relativize(file).toString().replace(File.separatorChar, '/');
+
+                if (name.endsWith(EXTENSION)) {
+                    worlds.add(name.substring(0, name.length() - EXTENSION.length()));
+                }
+
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path file, IOException ex) {
+                return FileVisitResult.CONTINUE; // Deleted in the meantime, or not accessible
+            }
+        });
 
         return worlds;
     }
@@ -101,6 +130,7 @@ public final class FileLoader implements SlimeLoader, Closeable {
         // Never leave a half written world behind if the server crashes
         Path file = file(worldName);
         Path temporary = new File(worldDir, worldName + EXTENSION + ".tmp").toPath();
+        Files.createDirectories(file.getParent());
         Files.write(temporary, serializedWorld);
 
         try {
@@ -130,8 +160,17 @@ public final class FileLoader implements SlimeLoader, Closeable {
 
     @Override
     public synchronized void deleteWorld(String worldName) throws UnknownWorldException, IOException {
-        Files.delete(existingFile(worldName));
+        Path file = existingFile(worldName);
+        Files.delete(file);
         release(worldName);
+
+        for (Path parent = file.getParent(); parent.startsWith(worldDir.toPath()) && !parent.equals(worldDir.toPath()); parent = parent.getParent()) {
+            try {
+                Files.delete(parent);
+            } catch (IOException ex) { // Not empty
+                break;
+            }
+        }
     }
 
     private boolean lock(String worldName) throws IOException {
@@ -139,7 +178,7 @@ public final class FileLoader implements SlimeLoader, Closeable {
             return false;
         }
 
-        FileChannel channel = FileChannel.open(new File(lockDir, worldName).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        FileChannel channel = FileChannel.open(lockFile(worldName).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         FileLock lock;
 
         try {

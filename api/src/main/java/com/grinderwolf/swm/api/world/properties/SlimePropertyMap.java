@@ -4,7 +4,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * A Property Map object.
+ * A Property Map object. Can be used by several threads at once, because worlds are stored in the background.
  */
 public class SlimePropertyMap {
 
@@ -21,7 +21,7 @@ public class SlimePropertyMap {
     /**
      * Return the current value of the given property, or its default if it is not set.
      */
-    public <T> T getValue(SlimeProperty<T> property) {
+    public synchronized <T> T getValue(SlimeProperty<T> property) {
         Object raw = properties.get(property.getNbtName());
         return raw == null ? property.getDefaultValue() : property.readValue(raw);
     }
@@ -31,7 +31,7 @@ public class SlimePropertyMap {
      *
      * @throws IllegalArgumentException if the value fails validation.
      */
-    public <T> void setValue(SlimeProperty<T> property, T value) {
+    public synchronized <T> void setValue(SlimeProperty<T> property, T value) {
         if (property.getValidator() != null && !property.getValidator().apply(value)) {
             throw new IllegalArgumentException("'" + value + "' is not a valid property value.");
         }
@@ -45,20 +45,24 @@ public class SlimePropertyMap {
      * on the providen map will be used.
      */
     public void merge(SlimePropertyMap propertyMap) {
-        properties.putAll(propertyMap.properties);
+        Map<String, Object> values = propertyMap.toMap();
+
+        synchronized (this) {
+            properties.putAll(values);
+        }
     }
 
     /**
      * Returns an independent copy of this map.
      */
     public SlimePropertyMap copy() {
-        return new SlimePropertyMap(new LinkedHashMap<>(properties));
+        return new SlimePropertyMap(toMap());
     }
 
     /**
      * Returns a copy of the raw values, keyed by {@link SlimeProperty#getNbtName()}.
      */
-    public Map<String, Object> toMap() {
+    public synchronized Map<String, Object> toMap() {
         return new LinkedHashMap<>(properties);
     }
 
@@ -70,7 +74,7 @@ public class SlimePropertyMap {
     }
 
     @Override
-    public String toString() {
+    public synchronized String toString() {
         return "SlimePropertyMap" + properties;
     }
 }
