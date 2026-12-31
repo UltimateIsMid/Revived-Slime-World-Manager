@@ -177,7 +177,8 @@ You need JDK 17 or newer.
 ./gradlew build
 ```
 
-The plugin ends up in `plugin/build/libs`. `build` also tests it against embedded MariaDB, MongoDB and Redis servers.
+The plugin ends up in `plugin/build/libs`. `build` also tests it against a real MariaDB server, and
+in-memory stand-ins for MongoDB and Redis.
 The world format is described in [FORMAT.md](FORMAT.md), and the old one in [LEGACY_SLIME_FORMAT.txt](LEGACY_SLIME_FORMAT.txt).
 
 ## Credits and license
