@@ -32,6 +32,11 @@ no effect before version 3.1.
 
 Either the world is read-only, or they're outside of its `saveBounds`. `/swm settings <world>` shows both.
 
+### What is lost if the server crashes?
+
+Everything that has changed since the last automatic save, so up to five minutes by default.
+[This can be changed](config/how-it-works.md#after-a-crash).
+
 ### "It's being used by another server"
 
 The world is locked. If the server that used it crashed, wait five minutes.

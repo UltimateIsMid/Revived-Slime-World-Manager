@@ -21,6 +21,11 @@ public final class RegionIndex {
     /** Whether a chunk that's written from now on is guaranteed to change the index. */
     private final boolean reliable;
 
+    private RegionIndex(byte[] digest) {
+        this.digest = digest;
+        this.reliable = true;
+    }
+
     private RegionIndex(Map<String, byte[]> headers) {
         MessageDigest digest;
 
@@ -70,6 +75,13 @@ public final class RegionIndex {
         }
 
         return new RegionIndex(headers);
+    }
+
+    /**
+     * Creates the index of a world that counts how often something has been written.
+     */
+    public static RegionIndex of(long version) {
+        return new RegionIndex(ByteBuffer.allocate(Long.BYTES).putLong(version).array());
     }
 
     /**

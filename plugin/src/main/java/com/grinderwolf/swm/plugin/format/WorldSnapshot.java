@@ -1,5 +1,7 @@
 package com.grinderwolf.swm.plugin.format;
 
+import com.grinderwolf.swm.plugin.server.ServerVersion;
+
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -62,15 +64,25 @@ public final class WorldSnapshot {
      * Returns the content of all region files, by the name of the folder and then the name of the file. The result
      * is remembered, so only the first call takes a while. The chunks must not be changed anymore afterwards.
      *
-     * @param externalChunks whether the server supports chunks bigger than 1 MiB (1.15+).
+     * @param serverVersion the data version of the server that is going to read the files.
      */
-    public Map<String, Map<String, byte[]>> pack(boolean externalChunks) throws IOException {
+    public Map<String, Map<String, byte[]>> pack(int serverVersion) throws IOException {
         synchronized (packed) {
             if (packed[0] == null) {
                 Map<String, Map<String, byte[]>> files = new LinkedHashMap<>();
 
                 for (String folder : FOLDERS) {
-                    files.put(folder, RegionFolder.pack(folders.get(folder), externalChunks));
+                    SortedMap<Long, byte[]> chunks = folders.get(folder);
+
+                    if (folder.equals(REGION) && serverVersion >= ServerVersion.V1_13) {
+                        chunks = new TreeMap<>(chunks);
+
+                        for (Map.Entry<Long, byte[]> chunk : chunks.entrySet()) {
+                            chunk.setValue(ChunkInspector.finish(chunk.getValue()));
+                        }
+                    }
+
+                    files.put(folder, RegionFolder.pack(chunks, serverVersion >= ServerVersion.V1_15));
                 }
 
                 packed[0] = files;

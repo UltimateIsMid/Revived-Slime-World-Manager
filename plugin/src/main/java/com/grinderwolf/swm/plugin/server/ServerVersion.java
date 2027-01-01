@@ -13,7 +13,7 @@ public final class ServerVersion {
     /** Data versions of the last releases before the API was able to tell. */
     private static final int V1_12 = 1343, V1_11 = 922, V1_10 = 512, V1_9 = 184, V1_8 = 0;
 
-    public static final int V1_13 = 1519, V1_15 = 2225;
+    public static final int V1_13 = 1519, V1_15 = 2225, V1_18 = 2860;
 
     private ServerVersion() {
     }

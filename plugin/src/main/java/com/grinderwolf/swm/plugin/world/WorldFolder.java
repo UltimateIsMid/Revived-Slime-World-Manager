@@ -5,6 +5,7 @@ import com.grinderwolf.swm.plugin.format.ChunkInspector;
 import com.grinderwolf.swm.plugin.format.RegionFolder;
 import com.grinderwolf.swm.plugin.format.RegionIndex;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
+import com.grinderwolf.swm.plugin.memory.MemoryStorage;
 
 import java.io.DataOutputStream;
 import java.io.File;
@@ -19,12 +20,14 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Properties;
 import java.util.List;
 import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.LongPredicate;
 
@@ -34,7 +37,7 @@ import java.util.function.LongPredicate;
  */
 public final class WorldFolder {
 
-    static final String STORED = "stored", READ_ONLY = "readOnly";
+    static final String STORED = "stored", READ_ONLY = "readOnly", IN_MEMORY = "inMemory";
 
     private static final String MARKER = "rswm.properties";
     /** An empty file inside every folder that only exists because the names of worlds inside of it contain slashes. */
@@ -46,6 +49,8 @@ public final class WorldFolder {
     private final File container;
     private final File root;
     private final File dimension;
+    /** Contains the chunks instead of this folder, or null. */
+    private volatile MemoryStorage memory;
 
     /**
      * @param container the folder that contains all worlds.
@@ -54,6 +59,51 @@ public final class WorldFolder {
         this.container = container;
         this.root = root;
         this.dimension = dimension;
+    }
+
+    void setMemory(MemoryStorage memory) {
+        this.memory = memory;
+    }
+
+    /**
+     * @see MemoryStorage#setCompressed(boolean)
+     */
+    void setCompressed(boolean compressed) {
+        MemoryStorage current = memory;
+
+        if (current != null) {
+            current.setCompressed(compressed);
+        }
+    }
+
+    MemoryStorage getMemory() {
+        return memory;
+    }
+
+    boolean isInMemory() {
+        return memory != null;
+    }
+
+    /**
+     * Writes everything that's only in memory into the folder, after storing the world has failed.
+     */
+    void rescue() throws IOException {
+        if (memory != null) {
+            Properties marker = readMarker(root);
+            marker.setProperty(STORED, "false");
+            writeMarker(marker);
+            Map<String, Map<String, byte[]>> files = memory.getFiles();
+            writeChunks(files != null ? files
+                    : Collections.singletonMap(WorldSnapshot.REGION, RegionFolder.pack(memory.getChunks(), false)));
+        }
+    }
+
+    void writeChunks(Map<String, Map<String, byte[]>> files) throws IOException {
+        for (Map.Entry<String, Map<String, byte[]>> folder : files.entrySet()) {
+            if (!folder.getValue().isEmpty()) {
+                RegionFolder.write(new File(dimension, folder.getKey()), folder.getValue());
+            }
+        }
     }
 
     public File getRoot() {
@@ -195,11 +245,7 @@ public final class WorldFolder {
         createRoot();
         writeMarker(marker);
 
-        for (Map.Entry<String, Map<String, byte[]>> folder : files.entrySet()) {
-            if (!folder.getValue().isEmpty()) {
-                RegionFolder.write(new File(dimension, folder.getKey()), folder.getValue());
-            }
-        }
+        writeChunks(files);
 
         if (worldId != null) {
             try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(new File(root, "uid.dat").toPath()))) {
@@ -213,14 +259,21 @@ public final class WorldFolder {
      * Reads the region files of the world without parsing them yet.
      */
     Capture capture() throws IOException {
-        return new Capture(dimension);
+        MemoryStorage current = memory;
+
+        if (current != null) {
+            current.verify();
+        }
+
+        return current != null ? new Capture(current) : new Capture(dimension);
     }
 
     /**
      * Reads which chunks the region files contain and when they were written.
      */
     RegionIndex index() throws IOException {
-        return RegionIndex.read(dimension);
+        MemoryStorage current = memory;
+        return current != null ? RegionIndex.of(current.getVersion()) : RegionIndex.read(dimension);
     }
 
     static void delete(File folder) throws IOException {
@@ -263,13 +316,26 @@ public final class WorldFolder {
      */
     public static final class Capture {
 
+        /** The content of the region files, or null if there are only chunks. */
         private final Map<String, Map<String, byte[]>> folders;
+        private final SortedMap<Long, byte[]> chunks;
+        private final RegionIndex index;
 
         Capture(Map<String, Map<String, byte[]>> folders) {
             this.folders = folders;
+            this.chunks = null;
+            this.index = null;
+        }
+
+        private Capture(MemoryStorage memory) {
+            this.index = RegionIndex.of(memory.getVersion()); // Has to come first, to notice what's written in the meantime
+            this.folders = memory.getFiles();
+            this.chunks = memory.getChunks();
         }
 
         public Capture(File dimension) throws IOException {
+            chunks = null;
+            index = null;
             folders = new HashMap<>();
 
             for (String folder : WorldSnapshot.FOLDERS) {
@@ -278,7 +344,7 @@ public final class WorldFolder {
         }
 
         RegionIndex index() {
-            return RegionIndex.of(folders);
+            return index != null ? index : RegionIndex.of(folders);
         }
 
         /**
@@ -299,7 +365,8 @@ public final class WorldFolder {
 
             for (String folder : WorldSnapshot.FOLDERS) {
                 // Points of interest are rebuilt by the server, so they're not worth failing for
-                SortedMap<Long, byte[]> chunks = RegionFolder.parse(folders.get(folder), folder.equals(WorldSnapshot.POI));
+                SortedMap<Long, byte[]> chunks = folders != null ? RegionFolder.parse(folders.get(folder), folder.equals(WorldSnapshot.POI))
+                        : folder.equals(WorldSnapshot.REGION) ? new TreeMap<>(this.chunks) : new TreeMap<>();
 
                 if (bounds != null) {
                     chunks.keySet().removeIf(key -> !bounds.test(key));

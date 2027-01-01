@@ -8,6 +8,10 @@ import com.grinderwolf.swm.plugin.SWMPlugin;
 import com.grinderwolf.swm.plugin.config.Messages;
 import com.grinderwolf.swm.plugin.format.RegionIndex;
 import com.grinderwolf.swm.plugin.format.WorldSnapshot;
+import com.grinderwolf.swm.plugin.memory.LegacyStorage;
+import com.grinderwolf.swm.plugin.memory.MemoryHandover;
+import com.grinderwolf.swm.plugin.memory.MemoryStorage;
+import com.grinderwolf.swm.plugin.memory.PathStorage;
 import com.grinderwolf.swm.plugin.server.ChunkFlusher;
 import com.grinderwolf.swm.plugin.server.DragonBattles;
 import com.grinderwolf.swm.plugin.server.GameRules;
@@ -30,6 +34,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -97,6 +102,13 @@ public final class WorldManager implements Listener {
     private final Map<String, ActiveWorld> active = new ConcurrentHashMap<>();
     /** Names of the worlds whose folder is being created or deleted. */
     private final Set<String> busy = ConcurrentHashMap.newKeySet();
+    /** Names of the worlds whose folder was created without any chunks. */
+    private final Set<String> withoutFiles = ConcurrentHashMap.newKeySet();
+    /** The world that is being added to the server. Only used on the main thread. */
+    private SlimeWorldImpl generating;
+    private WorldFolder generatingFolder;
+    private RegionIndex generatingIndex;
+    private volatile boolean memoryUnsupported;
     /** Everything that is stored goes through a single thread, so older data can never replace newer. */
     private final ExecutorService storage = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "RSWM storage"));
 
@@ -105,17 +117,31 @@ public final class WorldManager implements Listener {
         this.dataVersion = dataVersion;
         this.layout = WorldLayout.detect();
         this.flusher = new ChunkFlusher(plugin.getLogger());
+
+        // These open region files by their name, so there's no way to give them anything else
+        if (plugin.getSettings().isInMemory() && dataVersion >= ServerVersion.V1_13 && dataVersion < ServerVersion.V1_18) {
+            memoryUnsupported = true;
+            plugin.getLogger().info("Worlds can't be kept in memory on this server version, so temporary folders are used instead.");
+        }
     }
 
     public WorldLayout getLayout() {
         return layout;
     }
 
+    private boolean isInMemory() {
+        return plugin.getSettings().isInMemory() && !memoryUnsupported;
+    }
+
+    private boolean isLegacy() {
+        return dataVersion < ServerVersion.V1_13;
+    }
+
     /**
-     * Returns whether this server can load chunks bigger than 1 MiB.
+     * Returns whether worlds are given to the server as region files, no matter where they are.
      */
-    public boolean supportsExternalChunks() {
-        return dataVersion >= ServerVersion.V1_15;
+    public boolean needsRegionFiles() {
+        return !isInMemory() || !isLegacy();
     }
 
     private static String key(String worldName) {
@@ -151,9 +177,18 @@ public final class WorldManager implements Listener {
             Object id = world.getExtra().get(SlimeWorldImpl.UUID_KEY);
             UUID uuid = world.isPersistent() && id instanceof String ? UUID.fromString((String) id) : null;
 
-            createFolder(name, environment).create(world.getFiles(supportsExternalChunks()), createMarker(world, false), uuid);
+            boolean memory = isInMemory();
+            Properties marker = createMarker(world, memory);
+
+            if (memory) {
+                marker.setProperty(WorldFolder.IN_MEMORY, "true");
+                withoutFiles.add(key(name));
+            }
+
+            createFolder(name, environment).create(memory ? Collections.emptyMap() : world.getFiles(dataVersion), marker, uuid);
         } catch (IOException | RuntimeException ex) {
             deleteParents(layout.getRoot(name));
+            withoutFiles.remove(key(name));
             busy.remove(key(name));
             throw ex;
         }
@@ -189,6 +224,7 @@ public final class WorldManager implements Listener {
      */
     public void discard(SlimeWorldImpl world) {
         deleteFolder(layout.getRoot(world.getName()));
+        withoutFiles.remove(key(world.getName()));
         busy.remove(key(world.getName()));
     }
 
@@ -211,10 +247,18 @@ public final class WorldManager implements Listener {
                 creator.type(type);
             }
 
+            generating = world;
+            generatingFolder = folder;
+            generatingIndex = null;
             World bukkitWorld = Bukkit.createWorld(creator);
 
             if (bukkitWorld == null) {
                 throw new IllegalArgumentException(Messages.get("reason.refused", "world", world.getName()));
+            }
+
+            if (withoutFiles.contains(key(world.getName()))) { // The server would think that the world is empty
+                Bukkit.unloadWorld(bukkitWorld, false);
+                throw new IllegalStateException("The server did not announce world " + world.getName());
             }
 
             ActiveWorld activeWorld = new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder);
@@ -228,11 +272,11 @@ public final class WorldManager implements Listener {
                 }
             }
 
-            applyProperties(world, bukkitWorld);
+            applyProperties(world, bukkitWorld, folder.isInMemory());
 
             try {
-                Map<String, Map<String, byte[]>> files = world.getFiles(supportsExternalChunks());
-                activeWorld.stored = new Stored(RegionIndex.of(files), world.getComparable(captureExtra(activeWorld)));
+                Map<String, Map<String, byte[]>> files = folder.isInMemory() && isLegacy() ? null : world.getFiles(dataVersion);
+                activeWorld.stored = new Stored(folder.isInMemory() ? generatingIndex : RegionIndex.of(files), world.getComparable(captureExtra(activeWorld)));
                 world.releaseChunks(files);
             } catch (IOException ex) { // Only means that more memory is used and that it's stored once more than necessary
                 plugin.getLogger().log(Level.WARNING, "Failed to release the chunks of world " + world.getName(), ex);
@@ -246,16 +290,21 @@ public final class WorldManager implements Listener {
 
             throw ex;
         } finally {
+            generating = null;
+            generatingFolder = null;
+            withoutFiles.remove(key(world.getName()));
             busy.remove(key(world.getName()));
         }
     }
 
-    private void applyProperties(SlimeWorldImpl world, World bukkitWorld) {
+    private void applyProperties(SlimeWorldImpl world, World bukkitWorld, boolean inMemory) {
         SlimePropertyMap properties = world.getPropertyMap();
         WorldState.apply(bukkitWorld, world.getExtra().get(SlimeWorldImpl.STATE));
         GameRules.setAll(bukkitWorld, properties.getValue(SlimeProperties.GAME_RULES));
 
-        bukkitWorld.setAutoSave(!world.isReadOnly());
+        // Servers never release the chunks of worlds that aren't saved. In memory, saving doesn't
+        // touch the disk, and what it writes is thrown away once a read-only world is unloaded
+        bukkitWorld.setAutoSave(inMemory || !world.isReadOnly());
         bukkitWorld.setDifficulty(Difficulty.valueOf(properties.getValue(SlimeProperties.DIFFICULTY).toUpperCase(Locale.ROOT)));
         bukkitWorld.setSpawnFlags(properties.getValue(SlimeProperties.ALLOW_MONSTERS), properties.getValue(SlimeProperties.ALLOW_ANIMALS));
         bukkitWorld.setPVP(properties.getValue(SlimeProperties.PVP));
@@ -282,6 +331,34 @@ public final class WorldManager implements Listener {
                 event.getWorld().setKeepSpawnInMemory(false);
             } catch (RuntimeException | LinkageError ignored) { // Newer versions don't have spawn chunks at all
             }
+        }
+
+        if (generating != null && generating.getName().equalsIgnoreCase(event.getWorld().getName())
+                && withoutFiles.contains(key(generating.getName()))) {
+            try {
+                provideChunks(getHandle(event.getWorld()));
+                withoutFiles.remove(key(generating.getName()));
+            } catch (IOException ex) {
+                plugin.getLogger().log(Level.SEVERE, "Failed to provide the chunks of world " + generating.getName(), ex);
+            }
+        }
+    }
+
+    /**
+     * Gives the server the chunks of a world whose folder doesn't contain them. This is the last moment before it reads them.
+     */
+    private void provideChunks(Object handle) throws IOException {
+        try {
+            MemoryStorage memory = isLegacy() ? new LegacyStorage(handle, generatingFolder.getDimension(), generating.getSnapshot().getChunks(WorldSnapshot.REGION))
+                    : new PathStorage(handle, generatingFolder.getRoot(), generatingFolder.getDimension(), generating.getFiles(dataVersion));
+            generatingFolder.setMemory(memory);
+            generatingIndex = generatingFolder.index();
+        } catch (MemoryStorage.UnsupportedServerException ex) {
+            memoryUnsupported = true;
+            plugin.getLogger().log(Level.WARNING, "Worlds can't be kept in memory on this server, so temporary folders are used instead. ("
+                    + ex.getMessage() + ")", isLegacy() ? null : ex); // Newer servers can change, so the details matter
+            generatingFolder.writeChunks(generating.getFiles(dataVersion));
+            generatingFolder.writeMarker(createMarker(generating, false));
         }
     }
 
@@ -329,7 +406,7 @@ public final class WorldManager implements Listener {
         CompletableFuture<Void> future = new CompletableFuture<>();
 
         try {
-            flusher.save(world.bukkitWorld, world.folder.getDimension());
+            flusher.save(world.bukkitWorld, world.folder.isInMemory() ? null : world.folder.getDimension());
             WorldFolder.Capture capture = world.folder.capture();
             RegionIndex index = capture.index();
             Map<String, Object> extra = captureExtra(world);
@@ -391,7 +468,7 @@ public final class WorldManager implements Listener {
             return;
         }
 
-        flusher.save(world.bukkitWorld, world.folder.getDimension());
+        flusher.save(world.bukkitWorld, world.folder.isInMemory() ? null : world.folder.getDimension());
         RegionIndex index = world.folder.index();
 
         if (stored != null && stored.isUnchanged(index, comparable)) {
@@ -478,11 +555,13 @@ public final class WorldManager implements Listener {
 
         try {
             if (store) {
-                flusher.save(world.bukkitWorld, world.folder.getDimension());
+                world.folder.setCompressed(false); // They're going to be read in a moment
+                flusher.save(world.bukkitWorld, world.folder.isInMemory() ? null : world.folder.getDimension());
             }
 
             extra = captureExtra(world);
         } catch (IOException ex) {
+            world.folder.setCompressed(true);
             future.completeExceptionally(ex);
             return future;
         }
@@ -491,6 +570,7 @@ public final class WorldManager implements Listener {
 
         try {
             if (!Bukkit.unloadWorld(world.bukkitWorld, false)) {
+                world.folder.setCompressed(true);
                 future.complete(false);
                 return future;
             }
@@ -535,7 +615,10 @@ public final class WorldManager implements Listener {
         busy.add(key(name));
         active.remove(key(name), world);
         plugin.forget(slimeWorld);
-        flusher.releaseRegionFiles(world.handle, root);
+
+        if (!world.folder.isInMemory()) {
+            flusher.releaseRegionFiles(world.handle, root);
+        }
 
         storage.execute(() -> {
             Throwable failure = null;
@@ -558,6 +641,7 @@ public final class WorldManager implements Listener {
                 deleteFolder(root);
             } else {
                 plugin.getLogger().log(Level.SEVERE, "Failed to store world " + name, failure);
+                rescue(world);
                 moveToRecovery(root, name);
             }
 
@@ -569,6 +653,22 @@ public final class WorldManager implements Listener {
                 future.completeExceptionally(failure);
             }
         });
+    }
+
+    private void rescue(ActiveWorld world) {
+        try {
+            if (world.folder.isInMemory()) {
+                try {
+                    world.folder.getMemory().verify();
+                } catch (IOException ex) { // Not just a problem with the data source, so other worlds would have it, too
+                    memoryUnsupported = true;
+                }
+
+                world.folder.rescue();
+            }
+        } catch (IOException | RuntimeException | OutOfMemoryError ex) {
+            plugin.getLogger().log(Level.SEVERE, "Failed to write world " + world.world.getName() + " to its folder", ex);
+        }
     }
 
     private void unlock(SlimeWorldImpl world) throws IOException, SlimeException {
@@ -597,17 +697,28 @@ public final class WorldManager implements Listener {
         for (ActiveWorld world : active.values()) {
             SlimeWorldImpl slimeWorld = world.world;
 
+            if (world.folder.isInMemory()) { // In case only the plugin is reloaded
+                MemoryHandover.offer(world.handle, world.folder.getMemory());
+            }
+
             if (!slimeWorld.isPersistent()) {
                 continue;
             }
 
             try {
-                flusher.save(world.bukkitWorld, world.folder.getDimension());
+                flusher.save(world.bukkitWorld, world.folder.isInMemory() ? null : world.folder.getDimension());
                 store(world, world.folder.capture(), captureExtra(world), true);
-                world.folder.writeMarker(createMarker(slimeWorld, true));
+                Properties marker = createMarker(slimeWorld, true);
+
+                if (world.folder.isInMemory()) {
+                    marker.setProperty(WorldFolder.IN_MEMORY, "true");
+                }
+
+                world.folder.writeMarker(marker);
             } catch (Exception | OutOfMemoryError ex) {
                 plugin.getLogger().log(Level.SEVERE, "Failed to store world " + slimeWorld.getName()
                         + ". A copy of it will be kept the next time the server starts.", ex);
+                rescue(world);
             }
 
             try {
@@ -721,8 +832,14 @@ public final class WorldManager implements Listener {
                 World bukkitWorld = Bukkit.getWorld(name);
                 boolean readOnly = Boolean.parseBoolean(marker.getProperty(MARKER_READ_ONLY));
 
-                if (bukkitWorld != null) {
-                    adopt(name, bukkitWorld, readOnly, marker);
+                boolean inMemory = Boolean.parseBoolean(marker.getProperty(WorldFolder.IN_MEMORY));
+                MemoryStorage memory = bukkitWorld != null && inMemory ? MemoryHandover.take(getHandle(bukkitWorld)) : null;
+
+                if (bukkitWorld != null && inMemory && memory == null) {
+                    plugin.getLogger().severe("World " + name + " was already loaded, but the plugin that loaded it has not handed it over."
+                            + " Its changes will no longer be stored until the server is restarted!");
+                } else if (bukkitWorld != null) {
+                    adopt(name, bukkitWorld, readOnly, marker, memory);
                 } else if (readOnly || Boolean.parseBoolean(marker.getProperty(MARKER_STORED))) {
                     deleteFolder(root);
                 } else {
@@ -733,6 +850,8 @@ public final class WorldManager implements Listener {
                 plugin.getLogger().log(Level.SEVERE, "Failed to handle the folder " + root, ex);
             }
         }
+
+        MemoryHandover.clear();
     }
 
     private List<File> findManagedFolders() {
@@ -764,9 +883,10 @@ public final class WorldManager implements Listener {
         }
     }
 
-    private void adopt(String name, World bukkitWorld, boolean readOnly, Properties marker) throws IOException {
+    private void adopt(String name, World bukkitWorld, boolean readOnly, Properties marker, MemoryStorage memory) throws IOException {
         SlimePropertyMap properties = readProperties(marker);
         WorldFolder folder = createFolder(name, bukkitWorld.getEnvironment());
+        folder.setMemory(memory);
         String source = marker.getProperty(MARKER_SOURCE);
         SlimeLoader loader = source == null ? null : plugin.getLoader(source);
         boolean locked = false;
@@ -780,11 +900,19 @@ public final class WorldManager implements Listener {
             }
         }
 
-        WorldSnapshot snapshot = folder.capture().parse(dataVersion, new LinkedHashMap<>(), plugin.getSettings().isPruneEmptyChunks());
+        Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put(SlimeWorldImpl.STATE, WorldState.capture(bukkitWorld)); // Needed to reset the world
+        WorldSnapshot snapshot = folder.capture().parse(dataVersion, extra, plugin.getSettings().isPruneEmptyChunks());
         SlimeWorldImpl world = new SlimeWorldImpl(name, loader, snapshot, properties, readOnly || !locked, locked,
                 plugin.getSettings().getCompressionLevel(), plugin.getSnapshotCache());
-        world.releaseChunks(loader == null ? snapshot.pack(supportsExternalChunks()) : null);
-        folder.writeMarker(createMarker(world, false));
+        world.releaseChunks(loader == null && (memory == null || !isLegacy()) ? snapshot.pack(dataVersion) : null);
+        Properties newMarker = createMarker(world, memory != null);
+
+        if (memory != null) {
+            newMarker.setProperty(WorldFolder.IN_MEMORY, "true");
+        }
+
+        folder.writeMarker(newMarker);
         active.put(key(name), new ActiveWorld(world, bukkitWorld, getHandle(bukkitWorld), folder));
         plugin.remember(world);
         plugin.getLogger().info("World " + name + " was already loaded, taking it over.");

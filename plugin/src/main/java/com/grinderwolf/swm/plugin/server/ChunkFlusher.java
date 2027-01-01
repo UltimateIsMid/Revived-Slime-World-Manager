@@ -11,6 +11,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -21,8 +23,14 @@ import java.util.logging.Logger;
  */
 public final class ChunkFlusher {
 
+    private static final String PAPER_THREAD = "com.destroystokyo.paper.io.PaperFileIOThread$Holder";
+
     private final Logger logger;
     private boolean warned;
+
+    // Searching all the jars for a class that isn't there takes a while, so the results are kept
+    private static volatile Optional<Class<?>> paperThread;
+    private static final Map<Class<?>, Optional<Method>> FLUSHING_SAVES = new ConcurrentHashMap<>();
 
     public ChunkFlusher(Logger logger) {
         this.logger = logger;
@@ -30,13 +38,15 @@ public final class ChunkFlusher {
 
     /**
      * Saves a loaded world, and waits until it's completely on disk. Must be called on the main thread.
+     *
+     * @param dimension the folder to watch, or null if the world is in memory.
      */
     public void save(World world, File dimension) throws IOException {
         boolean autoSave = world.isAutoSave();
 
         try {
             Object handle = world.getClass().getMethod("getHandle").invoke(world);
-            Method flushingSave = findFlushingSave(handle.getClass());
+            Method flushingSave = FLUSHING_SAVES.computeIfAbsent(handle.getClass(), type -> Optional.ofNullable(findFlushingSave(type))).orElse(null);
 
             if (flushingSave != null) { // 1.14+
                 world.setAutoSave(true);
@@ -46,6 +56,10 @@ public final class ChunkFlusher {
             }
 
             world.save();
+
+            if (dimension == null) { // Chunks are never queued
+                return;
+            }
 
             // 1.8 to 1.13. There's also WorldServer#flushSave(), but it never returns in PaperSpigot 1.8.8
             if (waitForFileThread(handle.getClass())) {
@@ -102,15 +116,23 @@ public final class ChunkFlusher {
      * when a world has been saved, or even unloaded.
      */
     private static void waitForPaper(Object handle) throws ReflectiveOperationException {
-        Class<?> holder;
+        Optional<Class<?>> holder = paperThread;
 
-        try {
-            holder = Class.forName("com.destroystokyo.paper.io.PaperFileIOThread$Holder", true, handle.getClass().getClassLoader());
-        } catch (ClassNotFoundException ex) { // Spigot, or another version
+        if (holder == null) {
+            try {
+                holder = Optional.of(Class.forName(PAPER_THREAD, true, handle.getClass().getClassLoader()));
+            } catch (ClassNotFoundException ex) { // Spigot, or another version
+                holder = Optional.empty();
+            }
+
+            paperThread = holder;
+        }
+
+        if (!holder.isPresent()) {
             return;
         }
 
-        Field field = holder.getDeclaredField("INSTANCE");
+        Field field = holder.get().getDeclaredField("INSTANCE");
         field.setAccessible(true);
         Object thread = field.get(null);
 

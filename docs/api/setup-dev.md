@@ -14,7 +14,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly("com.grinderwolf:slimeworldmanager-api:3.1.0")
+    compileOnly("com.grinderwolf:slimeworldmanager-api:3.2.0")
 }
 ```
 
@@ -24,7 +24,7 @@ dependencies {
 <dependency>
     <groupId>com.grinderwolf</groupId>
     <artifactId>slimeworldmanager-api</artifactId>
-    <version>3.1.0</version>
+    <version>3.2.0</version>
     <scope>provided</scope>
 </dependency>
 ```

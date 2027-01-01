@@ -54,17 +54,17 @@ project moved on to AdvancedSlimePaper, a server fork. This one is for people wh
 ## How it works, and what that means for you
 
 Older versions replaced the server's internal chunk code, and needed to be rewritten for every Minecraft version.
-This one doesn't touch it. When a world is loaded, its chunks are unpacked into a temporary world folder and the
-server loads that like any other world. When it is saved, the folder is packed into a single compressed file again,
-and once it is unloaded the folder is deleted.
+This one leaves that code alone, and only changes where it reads and writes chunks: in memory instead of on the disk.
+When a world is saved, its chunks are packed into a single compressed file again.
 
 - **Supports many versions with one jar**, and custom server builds that keep the Bukkit API and the usual world format.
 - **Worlds are upgraded by the server itself**, so a world stored on 1.8 can be loaded on 26.3. As with every
   Minecraft world, there is no way back to an older version. Trying to do so is refused.
 - **It's made for small worlds**, such as lobbies, minigame maps and islands. A world is always loaded and stored as a
   whole, so big survival worlds need a lot of memory and can make the server lag whenever they're stored.
-- **Loaded worlds use some disk space.** They are not purely held in memory like in ASWM, so worlds are written to
-  the disk when they load, and the server's own chunk saving still applies.
+- **The chunks of loaded worlds stay in memory** on 1.8 to 1.12 and from 1.18 on. Only a small folder with files such as
+  `level.dat` exists while a world is loaded. Minecraft 1.13 to 1.17 and the very first Spigot 1.8 builds still use a
+  temporary world folder. You can [choose that for every version](docs/config/how-it-works.md#memory-or-folders).
 - **Copies are cheap.** All copies of a template share its data, so opening the same arena many times doesn't read it
   from scratch each time.
 - **The main world** (`level-name`) can't be a slime world, because the server loads it before any plugin.
@@ -125,7 +125,8 @@ Everything is inside `plugins/SlimeWorldManager`.
 MariaDB), `mongodb` and `redis`. Restart the server after changing it. Several servers can share one source. A world
 is locked while a server uses it, so others can only load it if it is read-only.
 
-**`config.yml`** contains the autosave interval, whether empty chunks are left out, and the compression level.
+**`config.yml`** contains the autosave interval, whether empty chunks are left out, the compression level, and whether
+worlds are kept in memory.
 
 **`messages.yml`** contains everything the plugin says, so you can [change or translate it](docs/config/messages.md).
 
@@ -154,15 +155,22 @@ dragon and for the area that is stored. [All settings are explained here](docs/c
 
 ### After a crash
 
-Worlds that have changed are stored every five minutes, when they are unloaded and when the server stops. If the server crashes, the
-temporary folder of each loaded world is moved to `plugins/SlimeWorldManager/recovery` on the next start. If the stored
-version misses something, import that folder under a new name.
+Worlds that have changed are stored every five minutes, when they are unloaded and when the server stops. If the server
+crashes, you lose what has changed since then. Lower `autosave-interval` to lose less, or turn off `in-memory-worlds`:
+then the temporary folder of each loaded world is moved to `plugins/SlimeWorldManager/recovery` on the next start, and can
+be imported under a new name.
 
 ### Metrics
 
 The plugin sends anonymous statistics, such as the number of players and the server version, to
 [bStats](https://bstats.org/plugin/bukkit/Revived%20Slime%20World%20Manager/36383). To turn that off for every plugin on
 your server, set `enabled: false` inside `plugins/bStats/config.yml`.
+
+## Updating from 3.1 or older
+
+Replace the jar and restart the server. Your worlds and settings keep working. Loaded worlds are now kept in memory, even if your
+`config.yml` is from an older version, which changes [what happens after a crash](#after-a-crash). To keep using folders,
+add `in-memory-worlds: false` to `config.yml`.
 
 ## Coming from SWM or ASWM
 
@@ -180,7 +188,7 @@ The plugin name, folder, permissions and `worlds.yml` stay the same, so replace 
 ## API
 
 The API isn't on a public Maven repository. Run `./gradlew :api:publishToMavenLocal`, add `mavenLocal()` and depend on
-`com.grinderwolf:slimeworldmanager-api:3.1.0` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
+`com.grinderwolf:slimeworldmanager-api:3.2.0` with the `provided` / `compileOnly` scope. Add `depend: [SlimeWorldManager]`
 to your `plugin.yml`.
 
 ```java
@@ -191,7 +199,7 @@ SlimePropertyMap properties = new SlimePropertyMap();
 properties.setValue(SlimeProperties.SPAWN_Y, 64);
 properties.setValue(SlimeProperties.DIFFICULTY, "normal");
 
-// Load a template once and keep it. Every copy shares its data, and is generated without writing files on the main thread
+// Load a template once and keep it. Every copy shares its data
 swm.asyncLoadWorld(loader, "arena", true, properties).thenAccept(loaded ->
         loaded.ifPresent(arena -> swm.asyncGenerateWorld(arena.clone("arena-1")).thenAccept(world -> {
             // world is an Optional<World>

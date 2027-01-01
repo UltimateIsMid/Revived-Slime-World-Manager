@@ -9,3 +9,8 @@ prune-empty-chunks: true
 
 # From 1 (fastest) to 19 (smallest).
 compression-level: 3
+
+# Whether the chunks of loaded worlds are kept in memory, which is faster than a temporary folder.
+# If the server crashes, everything since the last automatic save is lost, as there's no folder to
+# recover it from. Minecraft 1.13 to 1.17 always use folders. Only affects worlds loaded after changing it.
+in-memory-worlds: true

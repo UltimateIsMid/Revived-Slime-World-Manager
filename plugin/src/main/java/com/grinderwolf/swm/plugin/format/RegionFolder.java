@@ -118,7 +118,7 @@ public final class RegionFolder {
             System.arraycopy(region.array(), offset + 5, data, 0, length);
         }
 
-        switch (type) {
+        switch (getActualType(type, data)) {
             case 1:
                 return readFully(new GZIPInputStream(new ByteArrayInputStream(data)), data.length);
             case 2:
@@ -130,6 +130,23 @@ public final class RegionFolder {
             default:
                 throw new IOException("Unknown chunk compression type " + type);
         }
+    }
+
+    /**
+     * Servers look up the compression more than once while they write a chunk. {@link com.grinderwolf.swm.plugin.memory.PathStorage}
+     * can change it in between, so a chunk may say zlib and not be compressed, or the other way around. Uncompressed
+     * chunks always start with the id of a compound, which zlib data never does.
+     */
+    private static int getActualType(int type, byte[] data) {
+        boolean compound = data.length > 0 && data[0] == 10;
+
+        if (type == 2 && compound) {
+            return 3;
+        }
+
+        // 8 is the only compression method there is, and the two bytes of the header are a multiple of 31
+        boolean zlib = data.length > 1 && (data[0] & 0x0F) == 8 && ((data[0] & 0xFF) << 8 | data[1] & 0xFF) % 31 == 0;
+        return type == 3 && !compound && zlib ? 2 : type;
     }
 
     private static byte[] readFully(InputStream in, int compressedLength) throws IOException {

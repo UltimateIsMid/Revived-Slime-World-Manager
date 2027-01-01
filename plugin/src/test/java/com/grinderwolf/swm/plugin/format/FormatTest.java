@@ -61,6 +61,33 @@ class FormatTest {
         assertEquals("h\u00e9\u0000", Nbt.read(written).get("string"));
     }
 
+    /** Servers from 1.13 to 1.15 would empty these chunks otherwise. */
+    @Test
+    void oldChunksAreMarkedAsFinished() throws IOException {
+        long key = WorldSnapshot.key(0, 0), finishedKey = WorldSnapshot.key(1, 0), newKey = WorldSnapshot.key(2, 0);
+        Map<String, Object> level = compound("xPos", 0, "TerrainPopulated", (byte) 0, "LightPopulated", (byte) 0, "Sections",
+                list(compound("Blocks", new byte[]{1, 2})));
+        byte[] old = Nbt.write(compound("Level", level));
+        byte[] finished = Nbt.write(compound("Level", compound("TerrainPopulated", (byte) 1, "LightPopulated", (byte) 1)));
+        byte[] recent = Nbt.write(compound("Level", compound("Status", "full", "Text", "TerrainPopulated")));
+
+        for (int serverVersion : new int[]{1343, 1631, 4000}) {
+            WorldSnapshot snapshot = new WorldSnapshot(0, compound());
+            snapshot.getChunks(WorldSnapshot.REGION).put(key, old);
+            snapshot.getChunks(WorldSnapshot.REGION).put(finishedKey, finished);
+            snapshot.getChunks(WorldSnapshot.REGION).put(newKey, recent);
+            SortedMap<Long, byte[]> read = RegionFolder.parse(snapshot.pack(serverVersion).get(WorldSnapshot.REGION), false);
+            byte flag = (byte) (serverVersion == 1343 ? 0 : 1);
+            level.put("TerrainPopulated", flag);
+            level.put("LightPopulated", flag);
+
+            assertArrayEquals(Nbt.write(compound("Level", level)), read.get(key));
+            assertArrayEquals(finished, read.get(finishedKey));
+            assertArrayEquals(recent, read.get(newKey));
+            assertSame(old, snapshot.getChunks(WorldSnapshot.REGION).get(key)); // What is stored doesn't change
+        }
+    }
+
     @Test
     void keysKeepTheirSign() {
         for (int[] position : new int[][]{{0, 0}, {-1, 5}, {5, -1}, {-1875000, 1875000}}) {
@@ -140,6 +167,37 @@ class FormatTest {
         assertEquals(1, RegionFolder.parse(files, true).size());
     }
 
+    /**
+     * Happens if the compression is changed while the server is writing a chunk.
+     */
+    @Test
+    void wrongCompressionTypesAreNoticed() throws IOException {
+        byte[] chunk = random(1, 3_000);
+        chunk[0] = 10; // Like all chunks
+        SortedMap<Long, byte[]> chunks = new TreeMap<>();
+        chunks.put(WorldSnapshot.key(0, 0), chunk);
+
+        Map<String, byte[]> files = new LinkedHashMap<>(RegionFolder.pack(chunks, true));
+        byte[] region = files.get("r.0.0.mca").clone();
+        int offset = (ByteBuffer.wrap(region).getInt(0) >>> 8) * 4096;
+        assertEquals(2, region[offset + 4]);
+
+        region[offset + 4] = 3; // Compressed, but says that it's not
+        files.put("r.0.0.mca", region);
+        assertArrayEquals(chunk, RegionFolder.parse(files, false).get(WorldSnapshot.key(0, 0)));
+
+        for (byte type = 2; type <= 3; type++) { // Not compressed, no matter what it says
+            byte[] plain = new byte[8192 + 4096];
+            ByteBuffer buffer = ByteBuffer.wrap(plain);
+            buffer.putInt(0, 2 << 8 | 1);
+            buffer.putInt(8192, chunk.length + 1);
+            buffer.put(8196, type);
+            System.arraycopy(chunk, 0, plain, 8197, chunk.length);
+            files.put("r.0.0.mca", plain);
+            assertArrayEquals(chunk, RegionFolder.parse(files, false).get(WorldSnapshot.key(0, 0)));
+        }
+    }
+
     @Test
     void lz4() throws IOException {
         byte[] data = new byte[300_000];
@@ -183,8 +241,8 @@ class FormatTest {
     @Test
     void indexNoticesWrittenChunks(@TempDir File folder) throws IOException {
         WorldSnapshot snapshot = snapshot();
-        Map<String, Map<String, byte[]>> files = snapshot.pack(true);
-        assertSame(files, snapshot.withExtra(compound()).pack(true));
+        Map<String, Map<String, byte[]>> files = snapshot.pack(3000);
+        assertSame(files, snapshot.withExtra(compound()).pack(3000));
 
         for (Map.Entry<String, Map<String, byte[]>> entry : files.entrySet()) {
             RegionFolder.write(new File(folder, entry.getKey()), entry.getValue());

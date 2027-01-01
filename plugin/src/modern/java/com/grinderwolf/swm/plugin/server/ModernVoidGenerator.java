@@ -20,7 +20,7 @@ import java.util.Random;
 public final class ModernVoidGenerator extends ChunkGenerator {
 
     private final int spawnX, spawnY, spawnZ;
-    private final Biome biome;
+    private final Biome biome, listed;
 
     public ModernVoidGenerator(int spawnX, int spawnY, int spawnZ, String biomeName) {
         this.spawnX = spawnX;
@@ -30,6 +30,8 @@ public final class ModernVoidGenerator extends ChunkGenerator {
         NamespacedKey key = NamespacedKey.fromString(biomeName.toLowerCase(Locale.ROOT));
         Biome found = key == null ? null : Registry.BIOME.get(key);
         this.biome = found == null ? Registry.BIOME.get(NamespacedKey.minecraft("plains")) : found;
+        Biome theVoid = Registry.BIOME.get(NamespacedKey.minecraft("the_void"));
+        this.listed = theVoid == null ? biome : theVoid;
     }
 
     @Override
@@ -40,9 +42,14 @@ public final class ModernVoidGenerator extends ChunkGenerator {
                 return biome;
             }
 
+            /**
+             * The server only uses this list to find out which structures could be generated. As soon as strongholds are
+             * possible, it looks for places for all of them whenever a world is created, even if structures are turned off.
+             * That keeps all processor cores busy for a while, so this names a biome without any structures instead.
+             */
             @Override
             public List<Biome> getBiomes(WorldInfo info) {
-                return Collections.singletonList(biome);
+                return Collections.singletonList(listed);
             }
         };
     }

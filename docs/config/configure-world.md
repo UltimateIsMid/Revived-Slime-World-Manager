@@ -67,3 +67,4 @@ screen. `-8, -8, 7, 7` stands for the blocks from -128 to 127.
 | `autosave-interval` | `5` | Minutes between two saves of worlds that have changed. `0` turns it off. |
 | `prune-empty-chunks` | `true` | Leaves out chunks without any blocks and entities. Custom biomes of empty chunks are lost. |
 | `compression-level` | `3` | From `1` (fastest) to `19` (smallest). |
+| `in-memory-worlds` | `true` | Keeps loaded worlds in memory instead of a temporary folder. [More about it](how-it-works.md#memory-or-folders). |

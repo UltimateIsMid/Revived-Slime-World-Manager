@@ -15,4 +15,6 @@ There is only one jar. It doesn't depend on the Minecraft version, and nothing h
 
 Replace the jar and restart the server. Don't use `/reload` or a plugin manager to do so.
 
+Since version 3.2, loaded worlds are kept in memory. This changes [what happens after a crash](../config/how-it-works.md#after-a-crash).
+
 Next: [create your first world](using.md)

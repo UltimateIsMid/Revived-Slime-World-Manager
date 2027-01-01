@@ -306,7 +306,10 @@ public class SWMPlugin extends JavaPlugin implements SlimePlugin {
             SlimeWorldImpl world = new SlimeWorldImpl(worldName, loader, snapshot, SlimeWorldImpl.mergeProperties(snapshot, propertyMap),
                     readOnly, !readOnly, settings.getCompressionLevel(), snapshotCache);
             // Worlds are often read in the background but generated on the main thread, so do the slow part already
-            snapshot.pack(worldManager.supportsExternalChunks());
+            if (worldManager.needsRegionFiles()) {
+                snapshot.pack(dataVersion);
+            }
+
             success = true;
             return world;
         } finally {

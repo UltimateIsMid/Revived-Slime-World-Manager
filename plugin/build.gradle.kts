@@ -21,6 +21,7 @@ dependencies {
     implementation("org.mongodb:mongodb-driver-sync:4.11.5")
     implementation("redis.clients:jedis:3.10.0")
     implementation("org.slf4j:slf4j-nop:1.7.36")
+    implementation("org.ow2.asm:asm:9.8")
     implementation("org.bstats:bstats-bukkit:3.2.1")
 
     compileOnly(spigot8) { isTransitive = false }
@@ -74,6 +75,7 @@ tasks.named<ShadowJar>("shadowJar") {
     relocate("org.apache.commons.pool2", "$libs.pool2")
     relocate("org.slf4j", "$libs.slf4j")
     relocate("com.google.gson", "$libs.gson")
+    relocate("org.objectweb.asm", "$libs.asm")
     relocate("org.bstats", "$libs.bstats")
     // com.github.luben.zstd cannot be relocated, because its native library looks the classes up by name.
 

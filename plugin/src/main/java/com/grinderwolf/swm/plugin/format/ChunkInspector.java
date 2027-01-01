@@ -1,12 +1,15 @@
 package com.grinderwolf.swm.plugin.format;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 /**
  * Finds out which chunks don't contain anything worth storing, for every chunk layout since 1.8.
  */
 public final class ChunkInspector {
+
+    private static final byte[] POPULATED = "TerrainPopulated".getBytes(StandardCharsets.US_ASCII);
 
     private ChunkInspector() {
     }
@@ -96,6 +99,54 @@ public final class ChunkInspector {
 
     private static boolean isEmpty(NbtList list) {
         return list == null || list.isEmpty();
+    }
+
+    /**
+     * Marks a chunk saved by 1.12 or older as completely generated. Those versions only do that once all the chunks around
+     * it exist, which is hardly ever the case in a slime world. Newer servers would throw away all blocks of other chunks
+     * and generate them again.
+     *
+     * @return the same array if there was nothing to change.
+     */
+    static byte[] finish(byte[] chunk) throws IOException {
+        if (!contains(chunk, POPULATED)) { // Much faster than parsing every chunk
+            return chunk;
+        }
+
+        Map<String, Object> root = Nbt.read(chunk);
+        Map<String, Object> level = Nbt.compound(root.get("Level"));
+
+        if (level == null || !(level.get("TerrainPopulated") instanceof Byte)) {
+            return chunk;
+        }
+
+        if (isSet(level.get("TerrainPopulated")) && isSet(level.get("LightPopulated"))) {
+            return chunk;
+        }
+
+        level.put("TerrainPopulated", (byte) 1);
+        level.put("LightPopulated", (byte) 1);
+        return Nbt.write(root);
+    }
+
+    private static boolean isSet(Object value) {
+        return value instanceof Byte && (Byte) value != 0;
+    }
+
+    private static boolean contains(byte[] data, byte[] part) {
+        for (int i = 0; i <= data.length - part.length; i++) {
+            int matching = 0;
+
+            while (matching < part.length && data[i + matching] == part[matching]) {
+                matching++;
+            }
+
+            if (matching == part.length) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

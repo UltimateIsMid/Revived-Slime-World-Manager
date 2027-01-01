@@ -171,15 +171,21 @@ public final class SlimeWorldImpl implements SlimeWorld {
     /**
      * Returns the content of the region files the server is going to load.
      */
-    Map<String, Map<String, byte[]>> getFiles(boolean externalChunks) throws IOException {
+    Map<String, Map<String, byte[]>> getFiles(int serverVersion) throws IOException {
         Map<String, Map<String, byte[]>> current = files;
-        return current != null ? current : getSnapshot().pack(externalChunks);
+        return current != null ? current : getSnapshot().pack(serverVersion);
     }
 
     /**
      * Frees the memory used by the chunks, now that the server has them.
+     *
+     * @param packed the region files, or null if the server uses the chunks themselves.
      */
     void releaseChunks(Map<String, Map<String, byte[]>> packed) {
+        if (loader == null && packed == null) {
+            return; // Nobody else has them in this form
+        }
+
         if (loader == null) {
             files = packed;
         }
